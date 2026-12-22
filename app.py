@@ -8,13 +8,15 @@ from supabase import create_client, Client
 from st_click_detector import click_detector
 import hashlib
 import hmac
+import re
+from html import unescape
 import time
 from typing import Any, Callable, Iterable
 
 # =========================
 # CONFIG
 # =========================
-st.set_page_config(page_title="Reobote Imports", page_icon="🛒", layout="wide")
+st.set_page_config(page_title="Reobote Imports", page_icon="🛒", layout="wide", initial_sidebar_state="expanded")
 
 CLIENT_ID     = st.secrets["ML_CLIENT_ID"]
 CLIENT_SECRET = st.secrets["ML_CLIENT_SECRET"]
@@ -749,7 +751,8 @@ def get_recebimentos_futuros(user_id, token_hash, token):
     df = df.groupby("data", as_index=False)["valor"].sum().sort_values("data")
     return df
 
-def get_repasses_passados(user_id, token_hash, token, dias=15):
+@st.cache_data(ttl=900, show_spinner=False)
+def get_repasses_passados(user_id, token_hash, token, dias=30):
     """
     Repasses (net_received_amount) que JÁ foram liberados nos últimos `dias`.
     Mesma mecânica de get_recebimentos_futuros, mas com money_release_date no
@@ -828,33 +831,27 @@ def get_repasses_passados(user_id, token_hash, token, dias=15):
     return df
 
 
-def projetar_caixa(caixa_inicial, piso_diario, saidas_por_dia=None, horizonte_dias=30):
-    """
-    Projeção de PISO: aplica um mesmo valor diário conservador (piso_diario) para
-    todos os dias do horizonte, somando ao caixa e descontando as contas datadas.
-    É a linha 'minimamente garantida' — na prática tende a vir mais que o projetado.
-
-    caixa_inicial : saldo em conta hoje.
-    piso_diario   : média móvel dos últimos 15 dias corridos x haircut (ex.: 78%).
-    saidas_por_dia: dict {date: valor} com parcelas, DAS, etc.
-    Retorna DataFrame com entra, sai, fluxo e saldo por dia.
-    """
-    from datetime import date as _date, timedelta
+def projetar_caixa(caixa_inicial, piso_diario, saidas_por_dia=None, horizonte_dias=90,
+                   recebimentos_por_dia=None, data_inicio=None):
+    """Hoje até D+7: calendário; D+8 em diante: estimativa, sem sobreposição."""
+    from zoneinfo import ZoneInfo
+    hoje = data_inicio or datetime.now(ZoneInfo("America/Sao_Paulo")).date()
     saidas_por_dia = saidas_por_dia or {}
-    hoje = _date.today()
+    recebimentos_por_dia = recebimentos_por_dia or {}
     linhas, saldo = [], float(caixa_inicial)
     for i in range(horizonte_dias):
         d = hoje + timedelta(days=i)
-        entra = float(piso_diario)
-        sai   = float(saidas_por_dia.get(d, 0.0))
+        entra = float(recebimentos_por_dia.get(d, 0.0)) if i < 8 else float(piso_diario)
+        sai = float(saidas_por_dia.get(d, 0.0))
         saldo += entra - sai
         linhas.append({"data": d, "entra": entra, "sai": sai,
-                       "fluxo": entra - sai, "saldo": saldo})
+                       "fluxo": entra - sai, "saldo": saldo,
+                       "origem": "Programado" if i < 8 else "Estimado"})
     return pd.DataFrame(linhas)
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def get_custos_devolucao(order_ids_tuple, token_hash, token):
-    """Custo efetivamente cobrado do vendedor por pedido devolvido."""
+    """Custo original e custo líquido da devolução, por pedido."""
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
     if not order_ids_tuple:
@@ -878,17 +875,51 @@ def get_custos_devolucao(order_ids_tuple, token_hash, token):
             if resp.status_code == 200:
                 data = resp.json()
                 if data.get("currency_id") == "BRL":
-                    return order_id, max(float(data.get("amount") or 0), 0), True
+                    liquido = max(float(data.get("amount") or 0), 0)
+
+                    # O shipment da devolução preserva o custo original mesmo
+                    # quando a cobrança foi posteriormente reembolsada.
+                    original = 0.0
+                    ret = requests.get(
+                        f"{ML_API_BASE}/post-purchase/v2/claims/{claim_id}/returns",
+                        headers=headers, timeout=15,
+                    )
+                    if ret.status_code == 200:
+                        ret_data = ret.json() or {}
+                        shipment_ids = [s.get("shipment_id") for s in (ret_data.get("shipments") or [])
+                                        if s.get("shipment_id") and s.get("type") in (None, "return")]
+                        old_shipping = ret_data.get("shipping") or {}
+                        if old_shipping.get("id"):
+                            shipment_ids.append(old_shipping["id"])
+                        for shipment_id in set(shipment_ids):
+                            cost_resp = requests.get(
+                                f"{ML_API_BASE}/shipments/{shipment_id}/costs",
+                                headers={**headers, "x-format-new": "true"}, timeout=15,
+                            )
+                            if cost_resp.status_code == 200:
+                                original += sum(max(float(s.get("cost") or 0), 0)
+                                                for s in (cost_resp.json().get("senders") or []))
+
+                    situacao = "reembolsado" if original > 0 and liquido == 0 else (
+                        "cobrado" if liquido > 0 else "gratis")
+                    return order_id, {"amount": liquido, "original_amount": original,
+                                      "status": situacao, "confirmed": True}
         except (requests.RequestException, ValueError, TypeError):
             pass
-        return order_id, 0.0, False
+        return order_id, {"amount": 0.0, "original_amount": 0.0,
+                          "status": "nao_confirmado", "confirmed": False}
 
     custos = {}
     with ThreadPoolExecutor(max_workers=4) as executor:
         for future in as_completed([executor.submit(consultar, t) for t in tarefas]):
-            order_id, amount, confirmado = future.result()
-            if confirmado:
-                custos[order_id] = custos.get(order_id, 0.0) + amount
+            order_id, info = future.result()
+            if order_id in custos:
+                custos[order_id]["amount"] += info["amount"]
+                custos[order_id]["original_amount"] += info["original_amount"]
+                if info["status"] == "reembolsado":
+                    custos[order_id]["status"] = "reembolsado"
+            else:
+                custos[order_id] = info
     return custos
 
 
@@ -915,6 +946,17 @@ def parse_orders(orders, fretes=None, reembolsados=None, shipments_info=None, cu
         _sinfo      = shipments_info.get(shipping_id, {}) if shipping_id else {}
         ship_status = (_sinfo.get("status") or shipping.get("status") or "").lower()
         rev_fee     = float(_sinfo.get("reverse_fee") or 0)
+        custo_dev = custos_devolucao.get(str(order_id))
+        if isinstance(custo_dev, dict):
+            custo_dev_val = float(custo_dev.get("amount") or 0)
+            custo_dev_original = float(custo_dev.get("original_amount") or 0)
+            custo_dev_status = custo_dev.get("status", "nao_confirmado")
+            custo_dev_ok = bool(custo_dev.get("confirmed"))
+        else:
+            custo_dev_val = float(custo_dev if custo_dev is not None else rev_fee)
+            custo_dev_original = custo_dev_val
+            custo_dev_status = "cobrado" if custo_dev_val > 0 else "nao_confirmado"
+            custo_dev_ok = custo_dev_val > 0
         paid_amount = float(order.get("paid_amount") or 0)
         reemb_val   = float(reembolsados.get(str(order_id), 0) or 0)
         
@@ -949,7 +991,7 @@ def parse_orders(orders, fretes=None, reembolsados=None, shipments_info=None, cu
                 # Zero confirmado é gratuito; nunca substituir pelo frete de ida.
                 # O custo é do pedido: lançar uma vez, mesmo com vários itens.
                 if item_idx == 0:
-                    frete = float(custos_devolucao.get(str(order_id), rev_fee) or 0)
+                    frete = custo_dev_val
                 
                 # O repasse do ML é apenas o débito do frete reverso (prejuízo)
                 total_ml = -frete
@@ -972,6 +1014,9 @@ def parse_orders(orders, fretes=None, reembolsados=None, shipments_info=None, cu
                 "Cancelada": cancelada,
                 "Categoria": categoria,
                 "Reembolsado": reemb_val,
+                "Frete reverso original": custo_dev_original if categoria == "devolvida" else 0.0,
+                "Situação frete reverso": custo_dev_status if categoria == "devolvida" else "",
+                "Frete reverso confirmado": custo_dev_ok if categoria == "devolvida" else True,
             })
 
     return pd.DataFrame(rows) if rows else pd.DataFrame()
@@ -1976,10 +2021,10 @@ def render_shopee(sb, user_id: str):
         </div>""", unsafe_allow_html=True)
 
     def kpi_card(col, title, value, color="#1F2937"):
-        col.markdown(f"""<div style="background:#F4F1EA;border:1px solid transparent;border-radius:14px;
+        col.markdown(f"""<div style="background:#332f30;border:1px solid transparent;border-radius:14px;
                                      padding:18px 14px;text-align:center;min-height:150px;
                                      display:flex;flex-direction:column;justify-content:center;">
-            <div style="font-size:13px;font-weight:800;color:#44403C;text-transform:uppercase;
+            <div style="font-size:13px;font-weight:800;color:#ded5d4;text-transform:uppercase;
                         letter-spacing:.25px;margin-bottom:10px;">{title}</div>
             <div style="font-size:24px;color:{color};font-weight:900;letter-spacing:-.8px;
                         line-height:1.05;white-space:nowrap;">{value}</div>
@@ -2050,18 +2095,18 @@ def render_shopee(sb, user_id: str):
             html,body{{height:100%;}}
         </style>
         <a href='#' id='ads_toggle_shopee' style='text-decoration:none;color:inherit;display:block;'>
-          <div style='background:#F4F1EA;border:1px solid {_border};border-radius:14px;
+          <div style='background:#332f30;border:1px solid {_border};border-radius:14px;
                       padding:18px 14px;text-align:center;position:relative;cursor:pointer;
                       min-height:150px;box-sizing:border-box;
                       display:flex;flex-direction:column;justify-content:center;'>
             <span style='position:absolute;top:10px;right:12px;background:{_chip_bg};color:white;
                          font-size:9px;font-weight:700;letter-spacing:.5px;padding:3px 8px;
                          border-radius:99px;text-transform:uppercase;'>{_chip_txt}</span>
-            <div style='font-size:13px;font-weight:800;color:#44403C;text-transform:uppercase;
+            <div style='font-size:13px;font-weight:800;color:#ded5d4;text-transform:uppercase;
                         letter-spacing:.25px;margin-bottom:10px;'>ADS (Shopee Ads)</div>
             <div style='font-size:24px;color:{_ads_color};font-weight:900;letter-spacing:-.8px;
                         line-height:1.05;'>{_ads_val_html}</div>
-            <div style='font-size:11px;color:#64748B;margin-top:6px;'>{_ads_sub}</div>
+            <div style='font-size:11px;color:#c2b9b7;margin-top:6px;'>{_ads_sub}</div>
           </div>
         </a>
         """
@@ -2380,7 +2425,25 @@ st.markdown("""
 html,body,[class*="css"]{font-family:'Inter',sans-serif;}
 .main{background:#F5F7FB;}
 .block-container{padding-top:0!important;padding-bottom:2rem;max-width:1380px!important;margin:0 auto;}
-header[data-testid="stHeader"]{display:none!important;}
+header[data-testid="stHeader"]{background:transparent!important;}
+/* Tema da cópia de desenvolvimento: componentes HTML legados mantêm
+   as próprias cores até serem migrados e verificados individualmente. */
+[data-testid="stAppViewContainer"] {background:#201d1e;}
+[data-testid="stMain"] {color:#f2eeee;}
+.block-container {padding-top:1.5rem!important;}
+.hero {background:#332e2f!important; border:1px solid #51494a; box-shadow:none!important; border-radius:12px!important; min-height:0!important;}
+.card {background:#2b2728!important; border:1px solid #484142!important; box-shadow:none!important; border-radius:12px!important;}
+.small-title {color:#f2eeee!important; font-size:20px!important;}
+.muted {color:#c7bebd!important;}
+.metric-card {border:1px solid #51494a!important; border-radius:12px!important;}
+[data-testid="stSidebar"] [data-testid="stCaptionContainer"] {color:#c7bebd;}
+
+section[data-testid="stSidebar"]{background:#262122;color:#f2eeee;}
+section[data-testid="stSidebar"] [data-testid="stMarkdownContainer"]{color:#f2eeee;}
+section[data-testid="stSidebar"] button{border-radius:8px;text-align:left;}
+section[data-testid="stSidebar"] button[kind="primary"]{background:#514749;border-color:#655a5b;color:#fff;}
+section[data-testid="stSidebar"] button[kind="secondary"]{background:transparent;border-color:transparent;color:#f2eeee;}
+section[data-testid="stSidebar"] button[kind="secondary"]:hover{background:#443a3b;border-color:#675a5b;}
 #MainMenu,footer{display:none!important;}
 .navbar{background:linear-gradient(90deg,#1E1040 0%,#2D1B69 50%,#1E1040 100%);
         padding:0 32px;height:52px;display:flex;align-items:center;
@@ -2403,14 +2466,14 @@ header[data-testid="stHeader"]{display:none!important;}
 .metric-value{font-size:30px;font-weight:900;color:#020617;text-align:center;letter-spacing:-1px;}
 .metric-pill{margin:12px auto 0 auto;width:fit-content;border-radius:999px;padding:5px 16px;
              border:1px solid #E2E8F0;color:#94A3B8;font-weight:800;font-size:14px;background:#FAFBFF;}
-.kpi-card{background:#F4F1EA;border-radius:14px;padding:18px 14px;text-align:center;
+.kpi-card{background:#332f30;border-radius:14px;padding:18px 14px;text-align:center;
           min-height:112px;display:flex;flex-direction:column;justify-content:center;overflow:hidden;}
 /* Reset do iframe do click_detector (card ADS clicável) */
 iframe[title*="click_detector"], iframe[srcdoc*="ads_toggle"]{
     margin:0 !important; padding:0 !important; border:none !important;
     display:block !important; width:100% !important;
 }
-.kpi-title{font-size:13px;font-weight:800;color:#44403C;text-transform:uppercase;
+.kpi-title{font-size:13px;font-weight:800;color:#ded5d4;text-transform:uppercase;
            letter-spacing:.25px;margin-bottom:10px;white-space:nowrap;}
 .kpi-value{font-size:clamp(20px,2.05vw,28px);font-weight:900;color:#1F2937;
            letter-spacing:-.8px;white-space:nowrap;line-height:1.05;}
@@ -2459,6 +2522,33 @@ div[data-baseweb="select"]>div{border-radius:12px!important;border-color:#D8E0EC
     .navbar { padding: 0 12px !important; height: 44px !important; }
     .navbar-name { font-size: 12px !important; letter-spacing: 0.5px !important; }
 }
+/* Componentes legados comuns na linguagem visual do redesign. */
+.metric-card {background:#332f30!important; border:1px solid #51494a!important; min-height:120px!important; padding:18px!important;}
+.metric-card:after {height:3px!important;}
+.metric-title {color:#ded5d4!important; font-size:13px!important; text-align:left!important; margin-bottom:12px!important;}
+.metric-value {color:#f4eeee!important; font-size:26px!important; text-align:left!important;}
+.metric-pill {background:#41393a!important; color:#ded4d2!important; border-color:#615455!important; margin-left:0!important; font-size:11px!important;}
+.kpi-card {background:#332f30!important; border:1px solid #51494a!important;}
+.kpi-title {color:#ded5d4!important;}
+.kpi-value {color:#f4eeee!important;}
+.hero-title {font-size:30px!important; letter-spacing:-.02em!important;}
+.hero-value {font-size:40px!important; letter-spacing:-.02em!important;}
+.green-box {box-shadow:none!important; background:#246644!important;}
+.red-box {box-shadow:none!important; background:#873f43!important;}
+/* Superfícies e texto das tabelas e cartões herdados. */
+div[data-baseweb="select"] > div {background:#332f30!important; border-color:#51494a!important; box-shadow:none!important;}
+[data-testid="stMarkdownContainer"] :is(div,span,td,th)[style*="color:#0F172A" i],
+[data-testid="stMarkdownContainer"] :is(div,span,td,th)[style*="color:#020617" i],
+[data-testid="stMarkdownContainer"] :is(div,span,td,th)[style*="color:#1F2937" i] {color:#f2eeee!important;}
+[data-testid="stMarkdownContainer"] :is(div,span,td,th)[style*="color:#64748B" i] {color:#c2b9b7!important;}
+[data-testid="stMarkdownContainer"] :is(div,tr,td,th)[style*="background:#F8FAFC" i],
+[data-testid="stMarkdownContainer"] :is(div,tr,td,th)[style*="background:#F1F5F9" i] {background:#332f30!important;}
+.hero {min-height:0!important; padding:24px!important;}
+.hero > div {flex-wrap:wrap; gap:12px!important; align-items:center!important;}
+.hero [style*="min-width:320px"] {min-width:0!important; margin-left:auto;}
+.hero [style*="width:fit-content"] {border-radius:8px!important; font-size:12px!important; font-weight:600!important; padding:6px 10px!important;}
+.card:empty {display:none!important;}
+@media (min-width: 900px) { section[data-testid="stSidebar"] {width:230px!important; min-width:230px!important;} }
 </style>
 """, unsafe_allow_html=True)
 
@@ -2622,7 +2712,7 @@ if "access_token" not in st.session_state:
 # =========================
 # NAVBAR (só aparece após login)
 # =========================
-st.markdown('<div class="navbar"><span style="font-size:20px;">🛒</span><span class="navbar-name">REOBOTE IMPORTS</span></div>', unsafe_allow_html=True)
+
 
 # =========================================================
 # PROMOÇÕES ML — seller-promotions API
@@ -3337,6 +3427,115 @@ def render_promocoes(user_id, token):
                     st.rerun()
 
 
+def painel_ao_vivo_consultar(user_id, token, dia_anterior=False):
+    """Resumo de pedidos pagos; erros e respostas incompletas nunca viram zero."""
+    from zoneinfo import ZoneInfo
+    from decimal import Decimal, InvalidOperation
+    from collections import defaultdict
+    agora = datetime.now(ZoneInfo("America/Sao_Paulo"))
+    inicio_hoje = agora.replace(hour=0, minute=0, second=0, microsecond=0)
+    inicio = inicio_hoje - timedelta(days=1) if dia_anterior else inicio_hoje
+    fim = inicio_hoje - timedelta(microseconds=1) if dia_anterior else agora
+    offset, limit = 0, 50
+    pedidos = []
+    while True:
+        resposta = requests.get(f"{ML_API_BASE}/orders/search", headers={"Authorization": f"Bearer {token}"}, params={
+            "seller": str(user_id), "order.date_created.from": inicio.isoformat(),
+            "order.date_created.to": fim.isoformat(), "order.status": "paid",
+            "sort": "date_desc", "offset": offset, "limit": limit,
+        }, timeout=20)
+        resposta.raise_for_status()
+        dados = resposta.json()
+        if not isinstance(dados, dict):
+            raise ValueError("Resposta inválida de pedidos")
+        itens = dados.get("results")
+        paginacao = dados.get("paging") or {}
+        total = paginacao.get("total")
+        if not isinstance(itens, list) or not isinstance(total, int) or total < 0:
+            raise ValueError("Resposta incompleta de pedidos")
+        pedidos.extend(itens)
+        offset += len(itens)
+        if offset >= total:
+            break
+        if not itens or offset >= 10000:
+            raise ValueError("Paginação incompleta de pedidos")
+    vistos, compradores, produtos = set(), set(), defaultdict(lambda: ["", 0, Decimal("0")])
+    valor, unidades, compradores_completos = Decimal("0"), 0, True
+    por_hora = [Decimal("0") for _ in range(24)]
+    serie_disponivel = True
+    for pedido in pedidos:
+        if not isinstance(pedido, dict):
+            raise ValueError("Pedido inválido")
+        if pedido.get("status") != "paid":
+            continue
+        pedido_id = pedido.get("id")
+        if pedido_id is None:
+            raise ValueError("Pedido sem identificador")
+        if pedido_id in vistos:
+            continue
+        linhas = pedido.get("order_items") or []
+        if not linhas:
+            raise ValueError("Pedido sem itens")
+        linhas_validas = []
+        for linha in linhas:
+            if not isinstance(linha, dict):
+                raise ValueError("Item inválido")
+            item = linha.get("item") or {}
+            if not isinstance(item, dict):
+                raise ValueError("Item inválido")
+            try:
+                quantidade = int(linha["quantity"])
+                preco = Decimal(str(linha["unit_price"]))
+            except (KeyError, TypeError, ValueError, InvalidOperation) as exc:
+                raise ValueError("Item inválido") from exc
+            if not item.get("id") or quantidade < 0 or not preco.is_finite() or preco < 0:
+                raise ValueError("Item inválido")
+            linhas_validas.append((item, quantidade, preco * quantidade))
+        vistos.add(pedido_id)
+        try:
+            data_pedido = datetime.fromisoformat(str(pedido["date_created"]).replace("Z", "+00:00"))
+            if data_pedido.tzinfo is None:
+                raise ValueError("Data sem fuso horário")
+            data_pedido = data_pedido.astimezone(ZoneInfo("America/Sao_Paulo"))
+        except (KeyError, TypeError, ValueError):
+            serie_disponivel = False
+        else:
+            if data_pedido.date() != inicio.date():
+                raise ValueError("Pedido fora do período consultado")
+            por_hora[data_pedido.hour] += sum((linha[2] for linha in linhas_validas), Decimal("0"))
+        dados_comprador = pedido.get("buyer") or {}
+        comprador = dados_comprador.get("id") if isinstance(dados_comprador, dict) else None
+        if comprador is None:
+            compradores_completos = False
+        else:
+            compradores.add(comprador)
+        for item, quantidade, subtotal in linhas_validas:
+            valor += subtotal
+            unidades += quantidade
+            produto = produtos[str(item["id"])]
+            produto[0] = str(item.get("title") or "Produto")
+            produto[1] += quantidade
+            produto[2] += subtotal
+    ranking = sorted(produtos.items(), key=lambda p: (-p[1][1], -p[1][2], p[1][0], p[0]))
+    return {"valor": valor, "pedidos": len(vistos), "unidades": unidades,
+            "compradores": len(compradores) if compradores_completos else None,
+            "produto": ranking[0][1] if ranking else None, "produto_id": ranking[0][0] if ranking else None, "por_hora": por_hora if serie_disponivel else None, "atualizado": agora,
+            "user_id": str(user_id)}
+
+def painel_ao_vivo_estoque(item_id, token):
+    """Quantidade disponível informada pelo anúncio; ausência não significa zero."""
+    if not item_id:
+        return None
+    try:
+        url = f"{ML_API_BASE}/items/{urllib.parse.quote(str(item_id), safe='')}"
+        resposta = requests.get(url, headers={"Authorization": f"Bearer {token}"}, timeout=15)
+        resposta.raise_for_status()
+        produto = resposta.json()
+        quantidade = produto.get("available_quantity") if isinstance(produto, dict) else None
+        return quantidade if isinstance(quantidade, int) and not isinstance(quantidade, bool) and quantidade >= 0 else None
+    except (requests.RequestException, ValueError, TypeError, KeyError):
+        return None
+
 # =========================
 # DASHBOARD
 # =========================
@@ -3347,192 +3546,274 @@ nickname = get_user_info(str(user_id), token).get("nickname", "Vendedor")
 if "aba_ativa" not in st.session_state:
     st.session_state["aba_ativa"] = "financeiro"
 
-nav_cols = st.columns([3, 3, 2, 2, 2, 2, 2, 2])
 abas = [("financeiro","📊 Operação ML"), ("shopee","🛍️ Operação Shopee"), ("custos","📦 Custos"), ("regime","🏛️ Regime"), ("caixa","💰 Caixa"), ("fechamento","📅 Fechamento"), ("promocoes","🏷️ Promoções")]
-for col, (aba_id, aba_label) in zip(nav_cols[:7], abas):
-    with col:
+with st.sidebar:
+    st.markdown("### SellerPulse")
+    st.caption("Reobote Imports")
+    st.markdown("---")
+    for aba_id, aba_label in abas:
         if st.button(aba_label, use_container_width=True,
                      type="primary" if st.session_state["aba_ativa"] == aba_id else "secondary"):
             st.session_state["aba_ativa"] = aba_id
             st.rerun()
-with nav_cols[7]:
-    c1, c2 = st.columns([1,1])
-    with c2:
-        if st.button("🔓 Sair", use_container_width=True):
-            for k in ["access_token","refresh_token","user_id","expires_at","aba_ativa"]:
-                st.session_state.pop(k, None)
-            st.rerun()
+    st.markdown("---")
+    if st.button("🔓 Sair", use_container_width=True):
+        for k in ["access_token","refresh_token","user_id","expires_at","aba_ativa","painel_live_dados","painel_live_erro","painel_live_ontem"]:
+            st.session_state.pop(k, None)
+        st.rerun()
 
-st.markdown("<br>", unsafe_allow_html=True)
-
-# ══════════════════════════════════════════
-# ABA: FINANCEIRO
-# ══════════════════════════════════════════
-if st.session_state["aba_ativa"] == "financeiro":
-    import zoneinfo
-    tz_br    = zoneinfo.ZoneInfo("America/Sao_Paulo")
-    agora_br = datetime.now(tz_br)
-    hoje_str = agora_br.strftime("%Y-%m-%d")
-
-    col_f1, col_f2, col_f3, col_f4 = st.columns([2, 1.5, 1.5, 0.5])
-    with col_f1:
-        periodo = st.selectbox("Período", ["Hoje","7 dias","15 dias","30 dias","Personalizar"], index=1, key="periodo_sel")
-    with col_f4:
-        if st.button("🔄", help="Limpar cache e atualizar"):
-            st.cache_data.clear()
-            st.rerun()
-
-    # Datas personalizadas
-    if periodo == "Personalizar":
-        with col_f2:
-            data_ini = st.date_input("De", value=agora_br.date() - timedelta(days=7), key="data_ini")
-        with col_f3:
-            data_fim = st.date_input("Até", value=agora_br.date(), key="data_fim")
-        date_from = f"{data_ini}T00:00:00.000-03:00"
-        date_to   = f"{data_fim}T23:59:59.000-03:00"
-        label_periodo = f"{data_ini.strftime('%d/%m')} – {data_fim.strftime('%d/%m/%Y')}"
-    elif periodo == "Hoje":
-        date_from = f"{hoje_str}T00:00:00.000-03:00"
-        date_to   = f"{hoje_str}T23:59:59.000-03:00"
-        label_periodo = f"Hoje • {agora_br.strftime('%d/%m/%Y')}"
-    else:
-        dias = {"7 dias": 7, "15 dias": 15, "30 dias": 30}[periodo]
-        d = agora_br - timedelta(days=dias)
-        date_from = d.strftime("%Y-%m-%dT%H:%M:%S.000-03:00")
-        date_to   = agora_br.strftime("%Y-%m-%dT%H:%M:%S.000-03:00")
-        label_periodo = f"{periodo} • até {agora_br.strftime('%d/%m/%Y')}"
-
-    with st.spinner("Buscando vendas..."):
-        orders = get_orders(str(user_id), token, date_from, date_to)
-
-    if not orders:
-        st.info("Nenhuma venda encontrada no período.")
-        raise _PromoSkip()
-
-    shipping_ids = tuple(sorted({o.get("shipping",{}).get("id") for o in orders if o.get("shipping",{}).get("id")}))
-    token_hash   = token[-8:] if token else ""
-
-    with st.spinner("Buscando fretes..."):
-        shipments_info = fetch_shipments_batch(shipping_ids, token_hash, token)
-        fretes = {sid: info.get("cost", 0.0) for sid, info in shipments_info.items()}
-    # Detecta reembolsos nas orders já buscadas — sem chamada extra à API
-    reembolsados = get_orders_reembolsados(orders)
-
-    ids_devolucao = tuple(sorted(str(o.get("id")) for o in orders
-        if o.get("status") == "cancelled" or str(o.get("id")) in reembolsados))
-    custos_devolucao = get_custos_devolucao(ids_devolucao, token_hash, token)
-    df_raw = parse_orders(orders, fretes, reembolsados, shipments_info, custos_devolucao)
-    if df_raw.empty:
-        st.info("Nenhuma venda encontrada.")
-        raise _PromoSkip()
-
-    with st.spinner("Calculando custos e margens..."):
-        df = apply_costs_online(df_raw, str(user_id))
-
-    aprovadas   = df[~df["Cancelada"]]
-    canceladas  = df[df["Cancelada"]]
-    faturamento = aprovadas["Receita Bruta"].sum()
-    tarifas     = aprovadas["Taxas ML"].sum()
-    fretes_sum  = aprovadas["Frete"].sum()
-    custos      = aprovadas["Custo Total"].sum()
-    impostos    = aprovadas["Imposto"].sum()
-
-    # Gasto com ADS no mesmo período (ao vivo)
-    _adv_id_fin   = get_advertiser_id(token[-8:] if token else "", token)
-    _ads_from_fin = date_from[:10]  # YYYY-MM-DD
-    _ads_to_fin   = date_to[:10]
-    ads_cost      = fetch_ads_cost(_adv_id_fin, token[-8:] if token else "", token, _ads_from_fin, _ads_to_fin)
-
-    # Toggle ADS no lucro (clicável no card de ADS abaixo)
-    if "ads_on" not in st.session_state:
-        st.session_state["ads_on"] = True
-    ads_on  = st.session_state["ads_on"]
-    ads_eff = ads_cost if ads_on else 0.0
-
-    lucro_total = aprovadas["Lucro"].sum() - ads_eff
-    margem_real = (lucro_total / faturamento * 100) if faturamento > 0 else 0
-    # Salva lucro no session_state para uso no ROI do Caixa
-    if "lucro_acumulado" not in st.session_state or periodo == "Personalizar":
-        st.session_state["lucro_acumulado"] = lucro_total
-
-    # ── Descoberta: buscar dados dos sensores (exibidos no painel de diagnóstico abaixo) ──
-    _diag = None
-    _sensor_erro = None
-    _hist_erro = None
-    try:
-        _info = get_user_info(str(user_id), token) if token else {}
-        if not _info:
-            _sensor_erro = f"get_user_info retornou vazio (user_id={user_id}, token_ok={bool(token)})"
-        if _info:
-            _mk = extrair_marcadores_conta(_info)
-            _snap = montar_snapshot_sensores(_mk)
-            # histórico e persistência são OPCIONAIS: se a tabela não existir,
-            # os sensores atuais continuam aparecendo (só não há detecção de mudança).
-            _mud = {}
+# Áreas do dashboard e do painel contextual.
+_conteudo_redesign, _painel_redesign = st.columns([3.3, 1.7], gap="medium")
+with _painel_redesign:
+    @st.fragment(run_every="2min")
+    def renderizar_painel_ao_vivo():
+        from zoneinfo import ZoneInfo
+        st.markdown("#### Painel ao vivo")
+        st.caption("Mercado Livre · atualização a cada 2 minutos")
+        agora_painel = datetime.now(ZoneInfo("America/Sao_Paulo"))
+        dados = st.session_state.get("painel_live_dados")
+        expirou = (not dados or dados.get("user_id") != str(user_id)
+                   or dados["atualizado"].date() != agora_painel.date()
+                   or (agora_painel - dados["atualizado"]).total_seconds() >= 120)
+        atualizar = st.button("Atualizar agora", key="painel_live_atualizar", use_container_width=True)
+        if atualizar or expirou:
             try:
-                _hist = load_sensores_hist(str(user_id))
-                _mud = detectar_mudancas_sensores(_hist, _snap)
-                salvar_snapshot_sensores(str(user_id), _snap)
-            except Exception as _he:
-                _hist_erro = f"{type(_he).__name__}: {_he}"
-            _diag = (_mk, _snap, _mud, _info)
-    except Exception as _e:
-        _sensor_erro = f"Exceção ao ler /users/id: {type(_e).__name__}: {_e}"
+                token_painel = get_token()
+                if not token_painel:
+                    raise ValueError("Sessão expirada")
+                dados = painel_ao_vivo_consultar(user_id, token_painel)
+                dados["estoque"] = painel_ao_vivo_estoque(dados.get("produto_id"), token_painel)
+                st.session_state["painel_live_dados"] = dados
+                st.session_state.pop("painel_live_erro", None)
+                try:
+                    st.session_state["painel_live_ontem"] = painel_ao_vivo_consultar(user_id, token_painel, dia_anterior=True)
+                except (requests.RequestException, ValueError, TypeError, KeyError):
+                    st.session_state.pop("painel_live_ontem", None)
+            except (requests.RequestException, ValueError, TypeError, KeyError):
+                st.session_state.pop("painel_live_dados", None)
+                st.session_state.pop("painel_live_ontem", None)
+                st.session_state["painel_live_erro"] = True
+                dados = None
+        if st.session_state.get("painel_live_erro"):
+            st.warning("Não foi possível atualizar o painel. Verifique a conexão e tente novamente.")
+            return
+        if not dados:
+            st.info("Aguardando a primeira atualização.")
+            return
+        st.caption("Atualizado em " + dados["atualizado"].strftime("%d/%m/%Y às %H:%M"))
+        st.metric("Vendas de itens pagos hoje", _moeda(float(dados["valor"])))
+        st.caption("Preço dos itens × quantidade; pode diferir do painel oficial.")
+        st.markdown("**Tendência de vendas**")
+        ontem = st.session_state.get("painel_live_ontem")
+        serie_hoje = dados.get("por_hora")
+        serie_ontem = ontem.get("por_hora") if ontem else None
+        if serie_hoje is not None:
+            hora_atual = dados["atualizado"].hour
+            linhas = [{"Hora": h, "Valor": float(v), "Período": "Hoje"}
+                      for h, v in enumerate(serie_hoje) if h <= hora_atual]
+            if serie_ontem is not None:
+                linhas.extend({"Hora": h, "Valor": float(v), "Período": "Ontem"}
+                              for h, v in enumerate(serie_ontem))
+            grafico = alt.Chart(pd.DataFrame(linhas)).mark_line(point=True).encode(
+                x=alt.X("Hora:Q", scale=alt.Scale(domain=[0, 23]), axis=alt.Axis(title=None, tickCount=5)),
+                y=alt.Y("Valor:Q", axis=alt.Axis(title="R$", tickCount=3)),
+                color=alt.Color("Período:N", scale=alt.Scale(domain=["Hoje", "Ontem"] if serie_ontem is not None else ["Hoje"], range=["#7891ff", "#d778a4"] if serie_ontem is not None else ["#7891ff"]), legend=alt.Legend(title=None, orient="bottom", direction="horizontal")),
+                tooltip=["Período:N", alt.Tooltip("Hora:Q", format="02d"), alt.Tooltip("Valor:Q", format=".2f")]
+            ).properties(height=210)
+            st.altair_chart(grafico, use_container_width=True)
+            if serie_ontem is None:
+                st.caption("Comparação com ontem indisponível no momento.")
+        else:
+            st.caption("Tendência indisponível: há pedidos sem horário identificável.")
+        esquerda, direita = st.columns(2)
+        esquerda.metric("Pedidos", str(dados["pedidos"]))
+        direita.metric("Unidades", str(dados["unidades"]))
+        compradores = dados["compradores"]
+        esquerda.metric("Compradores identificados", str(compradores) if compradores is not None else "—")
+        direita.metric("Preço médio por unidade", _moeda(float(dados["valor"] / dados["unidades"])) if dados["unidades"] else "—")
+        st.caption("Visitas únicas e conversão: indisponíveis.")
+        st.markdown("**Mais vendido hoje**")
+        if dados["produto"]:
+            titulo, quantidade, valor = dados["produto"]
+            st.write(titulo)
+            estoque = dados.get("estoque")
+            st.caption(f"{quantidade} unidade(s) · {_moeda(float(valor))}")
+            st.caption(f"Estoque do anúncio: {estoque} unidade(s)" if estoque is not None else "Estoque do anúncio indisponível")
+        else:
+            st.caption("Nenhum pedido pago encontrado hoje.")
+    renderizar_painel_ao_vivo()
+with _conteudo_redesign:
+    st.markdown("<br>", unsafe_allow_html=True)
 
-    # HERO
-    st.markdown(
-        f'<div class="hero">'
-        f'<div style="display:flex;justify-content:space-between;gap:30px;align-items:flex-start;">'
-        f'<div>'
-        f'<p class="hero-small">Resumo</p>'
-        f'<h1 class="hero-title">Operação ML</h1>'
-        f'<div style="background:rgba(255,255,255,.18);color:white;border:1px solid rgba(255,255,255,.35);'
-        f'border-radius:999px;padding:10px 16px;font-weight:900;width:fit-content;">'
-        f'Período selecionado: {label_periodo}</div>'
-        f'</div>'
-        f'<div style="min-width:320px;">'
-        f'<div class="hero-value-label">Faturamento</div>'
-        f'<div class="hero-value">R$ {faturamento:,.2f}</div>'
-        f'</div>'
-        f'</div>'
-        f'</div>',
-        unsafe_allow_html=True)
+    # ══════════════════════════════════════════
+    # ABA: FINANCEIRO
+    # ══════════════════════════════════════════
+    if st.session_state["aba_ativa"] == "financeiro":
+        import zoneinfo
+        tz_br    = zoneinfo.ZoneInfo("America/Sao_Paulo")
+        agora_br = datetime.now(tz_br)
+        hoje_str = agora_br.strftime("%Y-%m-%d")
+
+        col_f1, col_f2, col_f3, col_f4 = st.columns([2, 1.5, 1.5, 0.5])
+        with col_f1:
+            periodo = st.selectbox("Período", ["Hoje","7 dias","15 dias","30 dias","Personalizar"], index=1, key="periodo_sel")
+        with col_f4:
+            if st.button("🔄", help="Limpar cache e atualizar"):
+                st.cache_data.clear()
+                st.rerun()
+
+        # Datas personalizadas
+        if periodo == "Personalizar":
+            with col_f2:
+                data_ini = st.date_input("De", value=agora_br.date() - timedelta(days=7), key="data_ini")
+            with col_f3:
+                data_fim = st.date_input("Até", value=agora_br.date(), key="data_fim")
+            date_from = f"{data_ini}T00:00:00.000-03:00"
+            date_to   = f"{data_fim}T23:59:59.000-03:00"
+            label_periodo = f"{data_ini.strftime('%d/%m')} – {data_fim.strftime('%d/%m/%Y')}"
+        elif periodo == "Hoje":
+            date_from = f"{hoje_str}T00:00:00.000-03:00"
+            date_to   = f"{hoje_str}T23:59:59.000-03:00"
+            label_periodo = f"Hoje • {agora_br.strftime('%d/%m/%Y')}"
+        else:
+            dias = {"7 dias": 7, "15 dias": 15, "30 dias": 30}[periodo]
+            d = agora_br - timedelta(days=dias)
+            date_from = d.strftime("%Y-%m-%dT%H:%M:%S.000-03:00")
+            date_to   = agora_br.strftime("%Y-%m-%dT%H:%M:%S.000-03:00")
+            label_periodo = f"{periodo} • até {agora_br.strftime('%d/%m/%Y')}"
+
+        with st.spinner("Buscando vendas..."):
+            orders = get_orders(str(user_id), token, date_from, date_to)
+
+        if not orders:
+            st.info("Nenhuma venda encontrada no período.")
+            st.stop()
+
+        shipping_ids = tuple(sorted({o.get("shipping",{}).get("id") for o in orders if o.get("shipping",{}).get("id")}))
+        token_hash   = token[-8:] if token else ""
+
+        with st.spinner("Buscando fretes..."):
+            shipments_info = fetch_shipments_batch(shipping_ids, token_hash, token)
+            fretes = {sid: info.get("cost", 0.0) for sid, info in shipments_info.items()}
+        # Detecta reembolsos nas orders já buscadas — sem chamada extra à API
+        reembolsados = get_orders_reembolsados(orders)
+
+        ids_devolucao = tuple(sorted(str(o.get("id")) for o in orders
+            if o.get("status") == "cancelled" or str(o.get("id")) in reembolsados))
+        custos_devolucao = get_custos_devolucao(ids_devolucao, token_hash, token)
+        df_raw = parse_orders(orders, fretes, reembolsados, shipments_info, custos_devolucao)
+        if df_raw.empty:
+            st.info("Nenhuma venda encontrada.")
+            st.stop()
+
+        with st.spinner("Calculando custos e margens..."):
+            df = apply_costs_online(df_raw, str(user_id))
+
+        aprovadas   = df[~df["Cancelada"]]
+        canceladas  = df[df["Cancelada"]]
+        devolvidas  = df[df["Categoria"] == "devolvida"]
+        faturamento = aprovadas["Receita Bruta"].sum()
+        tarifas     = aprovadas["Taxas ML"].sum()
+        fretes_sum  = aprovadas["Frete"].sum()
+        custos      = aprovadas["Custo Total"].sum()
+        impostos    = aprovadas["Imposto"].sum()
+
+        # Gasto com ADS no mesmo período (ao vivo)
+        _adv_id_fin   = get_advertiser_id(token[-8:] if token else "", token)
+        _ads_from_fin = date_from[:10]  # YYYY-MM-DD
+        _ads_to_fin   = date_to[:10]
+        ads_cost      = fetch_ads_cost(_adv_id_fin, token[-8:] if token else "", token, _ads_from_fin, _ads_to_fin)
+
+        # Toggle ADS no lucro (clicável no card de ADS abaixo)
+        if "ads_on" not in st.session_state:
+            st.session_state["ads_on"] = True
+        ads_on  = st.session_state["ads_on"]
+        ads_eff = ads_cost if ads_on else 0.0
+
+        lucro_total = aprovadas["Lucro"].sum() + devolvidas["Lucro"].sum() - ads_eff
+        margem_real = (lucro_total / faturamento * 100) if faturamento > 0 else 0
+        # Salva lucro no session_state para uso no ROI do Caixa
+        if "lucro_acumulado" not in st.session_state or periodo == "Personalizar":
+            st.session_state["lucro_acumulado"] = lucro_total
+
+        # ── Descoberta: buscar dados dos sensores (exibidos no painel de diagnóstico abaixo) ──
+        _diag = None
+        _sensor_erro = None
+        _hist_erro = None
+        try:
+            _info = get_user_info(str(user_id), token) if token else {}
+            if not _info:
+                _sensor_erro = f"get_user_info retornou vazio (user_id={user_id}, token_ok={bool(token)})"
+            if _info:
+                _mk = extrair_marcadores_conta(_info)
+                _snap = montar_snapshot_sensores(_mk)
+                # histórico e persistência são OPCIONAIS: se a tabela não existir,
+                # os sensores atuais continuam aparecendo (só não há detecção de mudança).
+                _mud = {}
+                try:
+                    _hist = load_sensores_hist(str(user_id))
+                    _mud = detectar_mudancas_sensores(_hist, _snap)
+                    salvar_snapshot_sensores(str(user_id), _snap)
+                except Exception as _he:
+                    _hist_erro = f"{type(_he).__name__}: {_he}"
+                _diag = (_mk, _snap, _mud, _info)
+        except Exception as _e:
+            _sensor_erro = f"Exceção ao ler /users/id: {type(_e).__name__}: {_e}"
+
+        # HERO
+        st.markdown(
+            f'<div class="hero">'
+            f'<div style="display:flex;justify-content:space-between;gap:30px;align-items:flex-start;">'
+            f'<div>'
+            f'<p class="hero-small">Resumo</p>'
+            f'<h1 class="hero-title">Operação ML</h1>'
+            f'<div style="background:rgba(255,255,255,.18);color:white;border:1px solid rgba(255,255,255,.35);'
+            f'border-radius:999px;padding:10px 16px;font-weight:900;width:fit-content;">'
+            f'Período selecionado: {label_periodo}</div>'
+            f'</div>'
+            f'<div style="min-width:320px;">'
+            f'<div class="hero-value-label">Faturamento</div>'
+            f'<div class="hero-value">R$ {faturamento:,.2f}</div>'
+            f'</div>'
+            f'</div>'
+            f'</div>',
+            unsafe_allow_html=True)
 
 
-    # KPIs — metric-card estilo local (dashed border + barra colorida)
-    def metric_card(col, title, value, sub, color):
-        col.markdown(f"""<div class="metric-card" style="--accent:{color};">
+        # KPIs — metric-card estilo local (dashed border + barra colorida)
+        def metric_card(col, title, value, sub, color):
+            col.markdown(f"""<div class="metric-card" style="--accent:{color};">
             <div class="metric-title">{title}</div>
             <div class="metric-value">{value}</div>
             <div class="metric-pill">{sub}</div>
         </div>""", unsafe_allow_html=True)
 
-    def kpi_card(col, title, value, color="#1F2937"):
-        col.markdown(f"""<div style="background:#F4F1EA;border:1px solid transparent;border-radius:14px;
+        def kpi_card(col, title, value, color="#1F2937"):
+            col.markdown(f"""<div style="background:#332f30;border:1px solid transparent;border-radius:14px;
                                      padding:18px 14px;text-align:center;min-height:150px;
                                      display:flex;flex-direction:column;justify-content:center;">
-            <div style="font-size:13px;font-weight:800;color:#44403C;text-transform:uppercase;
+            <div style="font-size:13px;font-weight:800;color:#ded5d4;text-transform:uppercase;
                         letter-spacing:.25px;margin-bottom:10px;">{title}</div>
             <div style="font-size:24px;color:{color};font-weight:900;letter-spacing:-.8px;
                         line-height:1.05;white-space:nowrap;">{value}</div>
         </div>""", unsafe_allow_html=True)
 
-    pct = lambda v: f"{v/faturamento*100:.1f}%" if faturamento else "0%"
-    fat_cancel   = canceladas["Receita Bruta"].sum()
-    ticket       = faturamento / len(aprovadas) if len(aprovadas) > 0 else 0
-    lucro_venda  = lucro_total / len(aprovadas) if len(aprovadas) > 0 else 0
+        pct = lambda v: f"{v/faturamento*100:.1f}%" if faturamento else "0%"
+        fat_cancel   = canceladas["Receita Bruta"].sum()
+        ticket       = faturamento / len(aprovadas) if len(aprovadas) > 0 else 0
+        lucro_venda  = lucro_total / len(aprovadas) if len(aprovadas) > 0 else 0
 
-    st.markdown('<div class="card">', unsafe_allow_html=True)
-    c1, c2, c3, c4 = st.columns(4)
-    metric_card(c1, "Tarifas",    f"R$ {tarifas:,.2f}",   pct(tarifas),    "#FBBF24")
-    metric_card(c2, "Custos",     f"R$ {custos:,.2f}",    pct(custos),     "#8B5CF6")
-    metric_card(c3, "Impostos",   f"R$ {impostos:,.2f}",  pct(impostos),   "#64748B")
-    metric_card(c4, "Canceladas", f"R$ {fat_cancel:,.2f}", f"{len(canceladas)} vendas", "#EF4444")
+        st.markdown('<div class="card">', unsafe_allow_html=True)
+        c1, c2, c3, c4 = st.columns(4)
+        metric_card(c1, "Tarifas",    f"R$ {tarifas:,.2f}",   pct(tarifas),    "#FBBF24")
+        metric_card(c2, "Custos",     f"R$ {custos:,.2f}",    pct(custos),     "#8B5CF6")
+        metric_card(c3, "Impostos",   f"R$ {impostos:,.2f}",  pct(impostos),   "#64748B")
+        metric_card(c4, "Canceladas", f"R$ {fat_cancel:,.2f}", f"{len(canceladas)} vendas", "#EF4444")
 
-    st.markdown("<br>", unsafe_allow_html=True)
-    left, right = st.columns([1,1])
-    with left:
-        st.markdown(f"""<div class="metric-card" style="--accent:#E5E7EB;min-height:138px;">
+        st.markdown("<br>", unsafe_allow_html=True)
+        left, right = st.columns([1,1])
+        with left:
+            st.markdown(f"""<div class="metric-card" style="--accent:#E5E7EB;min-height:138px;">
             <div style="display:flex;justify-content:space-between;align-items:flex-start;">
                 <div>
                     <div style="font-size:22px;font-weight:900;color:#020617;margin-bottom:12px;">Ticket Médio</div>
@@ -3545,106 +3826,106 @@ if st.session_state["aba_ativa"] == "financeiro":
                 </div>
             </div>
         </div>""", unsafe_allow_html=True)
-    with right:
-        box_cls = "green-box" if lucro_total >= 0 else "red-box"
-        st.markdown(f"""<div class="{box_cls}">
+        with right:
+            box_cls = "green-box" if lucro_total >= 0 else "red-box"
+            st.markdown(f"""<div class="{box_cls}">
             <div class="green-title">Lucro Líquido Real</div>
             <div class="green-value">R$ {lucro_total:,.2f}</div>
             <div class="green-sub">Margem real: {margem_real:.2f}%</div>
         </div>""", unsafe_allow_html=True)
-    st.markdown('</div>', unsafe_allow_html=True)
+        st.markdown('</div>', unsafe_allow_html=True)
 
-    # 7 KPI-cards bege em grade 3+3+1 simétrica
-    k1, k2, k3 = st.columns(3)
-    kpi_card(k1, "Receita Bruta",  f"R$ {faturamento:,.2f}")
-    kpi_card(k2, "Taxas ML",       f"R$ {tarifas:,.2f}",    "#EF4444")
-    kpi_card(k3, "Frete ML",       f"R$ {fretes_sum:,.2f}", "#EF4444")
-    st.markdown("<div style='height:16px;'></div>", unsafe_allow_html=True)
-    k4, k5, k6 = st.columns(3)
-    # Card ADS clicável: chip ON/OFF no canto superior direito
-    # Usa st_click_detector para o card inteiro virar clicável
-    _ads_color = "#EF4444" if ads_on else "#9CA3AF"
-    _ads_val_html = (
-        f"R$ {ads_cost:,.2f}" if ads_on
-        else f"<span style='text-decoration:line-through;'>R$ {ads_cost:,.2f}</span>"
-    )
-    _ads_sub   = "contando no lucro" if ads_on else "ignorado no lucro"
-    _chip_bg   = "#16A34A" if ads_on else "#9CA3AF"
-    _chip_txt  = "ON ⇋" if ads_on else "OFF ⇋"
-    _border    = "#EF4444" if ads_on else "#D1D5DB"
-    with k4:
-        _card_html = f"""
+        # 7 KPI-cards bege em grade 3+3+1 simétrica
+        k1, k2, k3 = st.columns(3)
+        kpi_card(k1, "Receita Bruta",  f"R$ {faturamento:,.2f}")
+        kpi_card(k2, "Taxas ML",       f"R$ {tarifas:,.2f}",    "#EF4444")
+        kpi_card(k3, "Frete ML",       f"R$ {fretes_sum:,.2f}", "#EF4444")
+        st.markdown("<div style='height:16px;'></div>", unsafe_allow_html=True)
+        k4, k5, k6 = st.columns(3)
+        # Card ADS clicável: chip ON/OFF no canto superior direito
+        # Usa st_click_detector para o card inteiro virar clicável
+        _ads_color = "#EF4444" if ads_on else "#9CA3AF"
+        _ads_val_html = (
+            f"R$ {ads_cost:,.2f}" if ads_on
+            else f"<span style='text-decoration:line-through;'>R$ {ads_cost:,.2f}</span>"
+        )
+        _ads_sub   = "contando no lucro" if ads_on else "ignorado no lucro"
+        _chip_bg   = "#16A34A" if ads_on else "#9CA3AF"
+        _chip_txt  = "ON ⇋" if ads_on else "OFF ⇋"
+        _border    = "#EF4444" if ads_on else "#D1D5DB"
+        with k4:
+            _card_html = f"""
         <style>
             body{{margin:0;padding:0;}}
             html,body{{height:100%;}}
         </style>
         <a href='#' id='ads_toggle' style='text-decoration:none;color:inherit;display:block;'>
-          <div style='background:#F4F1EA;border:1px solid {_border};border-radius:14px;
+          <div style='background:#332f30;border:1px solid {_border};border-radius:14px;
                       padding:18px 14px;text-align:center;position:relative;cursor:pointer;
                       min-height:150px;box-sizing:border-box;
                       display:flex;flex-direction:column;justify-content:center;'>
             <span style='position:absolute;top:10px;right:12px;background:{_chip_bg};color:white;
                          font-size:9px;font-weight:700;letter-spacing:.5px;padding:3px 8px;
                          border-radius:99px;text-transform:uppercase;'>{_chip_txt}</span>
-            <div style='font-size:13px;font-weight:800;color:#44403C;text-transform:uppercase;
+            <div style='font-size:13px;font-weight:800;color:#ded5d4;text-transform:uppercase;
                         letter-spacing:.25px;margin-bottom:10px;'>ADS (Product Ads)</div>
             <div style='font-size:24px;color:{_ads_color};font-weight:900;letter-spacing:-.8px;
                         line-height:1.05;'>{_ads_val_html}</div>
-            <div style='font-size:11px;color:#64748B;margin-top:6px;'>{_ads_sub}</div>
+            <div style='font-size:11px;color:#c2b9b7;margin-top:6px;'>{_ads_sub}</div>
           </div>
         </a>
         """
-        _clicked = click_detector(_card_html, key=f"ads_click_{ads_on}")
-        if _clicked == "ads_toggle":
-            st.session_state["ads_on"] = not ads_on
-            st.rerun()
-    kpi_card(k5, "Custo Produto",  f"R$ {custos:,.2f}",     "#EF4444")
-    kpi_card(k6, "Lucro Real",     f"R$ {lucro_total:,.2f}", "#059669" if lucro_total >= 0 else "#DC2626")
-    st.markdown("<div style='height:16px;'></div>", unsafe_allow_html=True)
-    k7, _, _ = st.columns(3)
-    kpi_card(k7, "Margem",         f"{margem_real:.2f}%",   "#B45309")
+            _clicked = click_detector(_card_html, key=f"ads_click_{ads_on}")
+            if _clicked == "ads_toggle":
+                st.session_state["ads_on"] = not ads_on
+                st.rerun()
+        kpi_card(k5, "Custo Produto",  f"R$ {custos:,.2f}",     "#EF4444")
+        kpi_card(k6, "Lucro Real",     f"R$ {lucro_total:,.2f}", "#059669" if lucro_total >= 0 else "#DC2626")
+        st.markdown("<div style='height:16px;'></div>", unsafe_allow_html=True)
+        k7, _, _ = st.columns(3)
+        kpi_card(k7, "Margem",         f"{margem_real:.2f}%",   "#B45309")
 
-    st.markdown("<br>", unsafe_allow_html=True)
+        st.markdown("<br>", unsafe_allow_html=True)
 
-    # Preparar dados dos gráficos
-    daily = aprovadas.copy()
-    daily["Dia"] = pd.to_datetime(daily["Data"]).dt.date
-    daily_agg = daily.groupby("Dia").agg(
-        Lucro=("Lucro","sum"), Receita=("Receita Bruta","sum"), Quantidade=("Quantidade","sum")
-    ).reset_index()
-    daily_agg["Dia"] = pd.to_datetime(daily_agg["Dia"])
-    media_lucro = daily_agg["Lucro"].mean()
-    daily_agg["Cor"] = daily_agg["Lucro"].apply(lambda x: "Acima" if x >= media_lucro else "Abaixo")
+        # Preparar dados dos gráficos
+        daily = aprovadas.copy()
+        daily["Dia"] = pd.to_datetime(daily["Data"]).dt.date
+        daily_agg = daily.groupby("Dia").agg(
+            Lucro=("Lucro","sum"), Receita=("Receita Bruta","sum"), Quantidade=("Quantidade","sum")
+        ).reset_index()
+        daily_agg["Dia"] = pd.to_datetime(daily_agg["Dia"])
+        media_lucro = daily_agg["Lucro"].mean()
+        daily_agg["Cor"] = daily_agg["Lucro"].apply(lambda x: "Acima" if x >= media_lucro else "Abaixo")
 
-    qty_daily = aprovadas.copy()
-    qty_daily["Dia"] = pd.to_datetime(qty_daily["Data"]).dt.date
-    qty_agg = qty_daily.groupby(["Dia","SKU"]).agg(Quantidade=("Quantidade","sum")).reset_index()
-    qty_agg["Dia"] = pd.to_datetime(qty_agg["Dia"])
+        qty_daily = aprovadas.copy()
+        qty_daily["Dia"] = pd.to_datetime(qty_daily["Data"]).dt.date
+        qty_agg = qty_daily.groupby(["Dia","SKU"]).agg(Quantidade=("Quantidade","sum")).reset_index()
+        qty_agg["Dia"] = pd.to_datetime(qty_agg["Dia"])
 
-    cores_sku = ["#7C3AED","#0EA5E9","#F59E0B","#16A34A","#EF4444"]
-    skus      = qty_agg["SKU"].unique().tolist() if not qty_agg.empty else []
-    cor_map   = {s: cores_sku[i % len(cores_sku)] for i, s in enumerate(skus)}
-    media_sku = qty_agg.groupby("SKU")["Quantidade"].mean().reset_index().rename(columns={"Quantidade":"Media"}) if not qty_agg.empty else pd.DataFrame()
+        cores_sku = ["#7C3AED","#0EA5E9","#F59E0B","#16A34A","#EF4444"]
+        skus      = qty_agg["SKU"].unique().tolist() if not qty_agg.empty else []
+        cor_map   = {s: cores_sku[i % len(cores_sku)] for i, s in enumerate(skus)}
+        media_sku = qty_agg.groupby("SKU")["Quantidade"].mean().reset_index().rename(columns={"Quantidade":"Media"}) if not qty_agg.empty else pd.DataFrame()
 
-    # Layout duas colunas
-    gc1, gc2 = st.columns(2)
+        # Layout duas colunas
+        gc1, gc2 = st.columns(2)
 
-    # ── Coluna esquerda: Resumo de Vendas ──
-    with gc1:
-        st.markdown('<div class="card" style="height:100%;">', unsafe_allow_html=True)
-        st.markdown("**Resumo de Vendas**")
-        st.markdown(f'<div style="color:#64748B;font-size:13px;margin-bottom:16px;">{label_periodo}</div>', unsafe_allow_html=True)
+        # ── Coluna esquerda: Resumo de Vendas ──
+        with gc1:
+            st.markdown('<div class="card" style="height:100%;">', unsafe_allow_html=True)
+            st.markdown("**Resumo de Vendas**")
+            st.markdown(f'<div style="color:#64748B;font-size:13px;margin-bottom:16px;">{label_periodo}</div>', unsafe_allow_html=True)
 
-        # Métricas em grid 2x2
-        qtd_vendas = int(aprovadas["Quantidade"].sum())
-        qtd_cancel = len(canceladas)
-        val_cancel = canceladas["Receita Bruta"].sum()
+            # Métricas em grid 2x2
+            qtd_vendas = int(aprovadas["Quantidade"].sum())
+            qtd_cancel = len(canceladas)
+            val_cancel = canceladas["Receita Bruta"].sum()
 
 
 
-        m1, m2 = st.columns(2)
-        with m1:
-            st.markdown(f"""
+            m1, m2 = st.columns(2)
+            with m1:
+                st.markdown(f"""
             <div style="margin-bottom:20px;">
                 <div style="font-size:12px;font-weight:700;color:#7C3AED;">Vendas</div>
                 <div style="font-size:36px;font-weight:900;color:#0F172A;line-height:1.1;">{len(aprovadas)}</div>
@@ -3656,8 +3937,8 @@ if st.session_state["aba_ativa"] == "financeiro":
                 <div style="font-size:12px;color:#64748B;">lucro/venda R$ {lucro_total/len(aprovadas):.2f}</div>
             </div>
             """, unsafe_allow_html=True)
-        with m2:
-            st.markdown(f"""
+            with m2:
+                st.markdown(f"""
             <div style="margin-bottom:20px;">
                 <div style="font-size:12px;font-weight:700;color:#EF4444;">Cancelamentos</div>
                 <div style="font-size:36px;font-weight:900;color:#0F172A;line-height:1.1;">{qtd_cancel}</div>
@@ -3670,93 +3951,93 @@ if st.session_state["aba_ativa"] == "financeiro":
             </div>
             """, unsafe_allow_html=True)
 
-        st.markdown("<br>", unsafe_allow_html=True)
+            st.markdown("<br>", unsafe_allow_html=True)
 
-        # Mini gráfico de receita por dia — gradiente roxo estilo local
-        if len(daily_agg) > 1:
-            mini = alt.Chart(daily_agg).mark_area(
-                interpolate="monotone",
-                color=alt.Gradient(gradient="linear",
-                    stops=[alt.GradientStop(color="#8B5CF666",offset=0),
-                           alt.GradientStop(color="#FFFFFF00",offset=1)],
-                    x1=1,x2=1,y1=1,y2=0),
-                line={"color":"#7C3AED","strokeWidth":3}
-            ).encode(
-                x=alt.X("Dia:T", title=None, axis=alt.Axis(labelAngle=0, format="%d/%m", labelFontSize=10)),
-                y=alt.Y("Receita:Q", title=None),
-                tooltip=[alt.Tooltip("Dia:T",format="%d/%m/%Y",title="Data"),
-                         alt.Tooltip("Receita:Q",format=",.2f",title="Receita")]
-            ).properties(height=230)
-            st.altair_chart(mini, use_container_width=True)
+            # Mini gráfico de receita por dia — gradiente roxo estilo local
+            if len(daily_agg) > 1:
+                mini = alt.Chart(daily_agg).mark_area(
+                    interpolate="monotone",
+                    color=alt.Gradient(gradient="linear",
+                        stops=[alt.GradientStop(color="#8B5CF666",offset=0),
+                               alt.GradientStop(color="#FFFFFF00",offset=1)],
+                        x1=1,x2=1,y1=1,y2=0),
+                    line={"color":"#7C3AED","strokeWidth":3}
+                ).encode(
+                    x=alt.X("Dia:T", title=None, axis=alt.Axis(labelAngle=0, format="%d/%m", labelFontSize=10)),
+                    y=alt.Y("Receita:Q", title=None),
+                    tooltip=[alt.Tooltip("Dia:T",format="%d/%m/%Y",title="Data"),
+                             alt.Tooltip("Receita:Q",format=",.2f",title="Receita")]
+                ).properties(height=230)
+                st.altair_chart(mini, use_container_width=True)
 
-        st.markdown('</div>', unsafe_allow_html=True)
+            st.markdown('</div>', unsafe_allow_html=True)
 
-    # ── Coluna direita: Resumo do Período (quantidade por SKU) ──
-    with gc2:
-        st.markdown('<div class="card" style="height:100%;">', unsafe_allow_html=True)
-        st.markdown("**Resumo do Período**")
-        st.markdown(f'<div style="color:#64748B;font-size:13px;margin-bottom:16px;">Quantidade vendida por dia no período selecionado — {label_periodo}</div>', unsafe_allow_html=True)
+        # ── Coluna direita: Resumo do Período (quantidade por SKU) ──
+        with gc2:
+            st.markdown('<div class="card" style="height:100%;">', unsafe_allow_html=True)
+            st.markdown("**Resumo do Período**")
+            st.markdown(f'<div style="color:#64748B;font-size:13px;margin-bottom:16px;">Quantidade vendida por dia no período selecionado — {label_periodo}</div>', unsafe_allow_html=True)
 
-        if len(qty_agg) > 1:
-            # Enriquecer qty_agg com receita e lucro por dia/SKU para o tooltip
-            daily_sku = aprovadas.copy()
-            daily_sku["Dia"] = pd.to_datetime(daily_sku["Data"]).dt.date
-            daily_sku_agg = daily_sku.groupby(["Dia","SKU"]).agg(
-                Quantidade=("Quantidade","sum"),
-                Receita=("Receita Bruta","sum"),
-                Lucro=("Lucro","sum"),
-                Frete=("Frete","sum"),
-                Tarifa=("Taxas ML","sum"),
-            ).reset_index()
-            daily_sku_agg["Dia"] = pd.to_datetime(daily_sku_agg["Dia"])
-            daily_sku_agg["Margem"] = (daily_sku_agg["Lucro"] / daily_sku_agg["Receita"] * 100).round(1)
-            daily_sku_agg["Receita_fmt"]   = daily_sku_agg["Receita"].apply(lambda x: f"R$ {x:,.2f}")
-            daily_sku_agg["Lucro_fmt"]     = daily_sku_agg["Lucro"].apply(lambda x: f"R$ {x:,.2f}")
+            if len(qty_agg) > 1:
+                # Enriquecer qty_agg com receita e lucro por dia/SKU para o tooltip
+                daily_sku = aprovadas.copy()
+                daily_sku["Dia"] = pd.to_datetime(daily_sku["Data"]).dt.date
+                daily_sku_agg = daily_sku.groupby(["Dia","SKU"]).agg(
+                    Quantidade=("Quantidade","sum"),
+                    Receita=("Receita Bruta","sum"),
+                    Lucro=("Lucro","sum"),
+                    Frete=("Frete","sum"),
+                    Tarifa=("Taxas ML","sum"),
+                ).reset_index()
+                daily_sku_agg["Dia"] = pd.to_datetime(daily_sku_agg["Dia"])
+                daily_sku_agg["Margem"] = (daily_sku_agg["Lucro"] / daily_sku_agg["Receita"] * 100).round(1)
+                daily_sku_agg["Receita_fmt"]   = daily_sku_agg["Receita"].apply(lambda x: f"R$ {x:,.2f}")
+                daily_sku_agg["Lucro_fmt"]     = daily_sku_agg["Lucro"].apply(lambda x: f"R$ {x:,.2f}")
 
-            base_qty = alt.Chart(daily_sku_agg)
+                base_qty = alt.Chart(daily_sku_agg)
 
-            area_qty = base_qty.mark_area(interpolate="monotone", opacity=0.18, line=True).encode(
-                x=alt.X("Dia:T", title=None, axis=alt.Axis(format="%d/%m", labelFontSize=10)),
-                y=alt.Y("Quantidade:Q", title="Quantidade vendida", stack=None, axis=alt.Axis(labelFontSize=10)),
-                color=alt.Color("SKU:N", scale=alt.Scale(domain=skus, range=[cor_map[s] for s in skus]), legend=None),
-            )
-            pontos_qty = base_qty.mark_point(filled=True, size=70).encode(
-                x="Dia:T",
-                y="Quantidade:Q",
-                color=alt.Color("SKU:N", scale=alt.Scale(domain=skus, range=[cor_map[s] for s in skus]), legend=None),
-                tooltip=[
-                    alt.Tooltip("Dia:T",        title="Data",     format="%d/%m/%Y"),
-                    alt.Tooltip("SKU:N",         title="SKU"),
-                    alt.Tooltip("Quantidade:Q",  title="Qtd vendida"),
-                    alt.Tooltip("Receita_fmt:N", title="Receita"),
-                    alt.Tooltip("Lucro_fmt:N",   title="Lucro"),
-                    alt.Tooltip("Margem:Q",      title="Margem %", format=".1f"),
-                ]
-            )
-            media_rules = alt.Chart(media_sku).mark_rule(strokeDash=[4,3], strokeWidth=1.5, opacity=0.5).encode(
-                y="Media:Q",
-                color=alt.Color("SKU:N", scale=alt.Scale(domain=skus, range=[cor_map[s] for s in skus]), legend=None)
-            )
-            st.altair_chart((area_qty + pontos_qty + media_rules).properties(height=240), use_container_width=True)
-        else:
-            st.info("Gráfico disponível com 2+ dias de dados.")
+                area_qty = base_qty.mark_area(interpolate="monotone", opacity=0.18, line=True).encode(
+                    x=alt.X("Dia:T", title=None, axis=alt.Axis(format="%d/%m", labelFontSize=10)),
+                    y=alt.Y("Quantidade:Q", title="Quantidade vendida", stack=None, axis=alt.Axis(labelFontSize=10)),
+                    color=alt.Color("SKU:N", scale=alt.Scale(domain=skus, range=[cor_map[s] for s in skus]), legend=None),
+                )
+                pontos_qty = base_qty.mark_point(filled=True, size=70).encode(
+                    x="Dia:T",
+                    y="Quantidade:Q",
+                    color=alt.Color("SKU:N", scale=alt.Scale(domain=skus, range=[cor_map[s] for s in skus]), legend=None),
+                    tooltip=[
+                        alt.Tooltip("Dia:T",        title="Data",     format="%d/%m/%Y"),
+                        alt.Tooltip("SKU:N",         title="SKU"),
+                        alt.Tooltip("Quantidade:Q",  title="Qtd vendida"),
+                        alt.Tooltip("Receita_fmt:N", title="Receita"),
+                        alt.Tooltip("Lucro_fmt:N",   title="Lucro"),
+                        alt.Tooltip("Margem:Q",      title="Margem %", format=".1f"),
+                    ]
+                )
+                media_rules = alt.Chart(media_sku).mark_rule(strokeDash=[4,3], strokeWidth=1.5, opacity=0.5).encode(
+                    y="Media:Q",
+                    color=alt.Color("SKU:N", scale=alt.Scale(domain=skus, range=[cor_map[s] for s in skus]), legend=None)
+                )
+                st.altair_chart((area_qty + pontos_qty + media_rules).properties(height=240), use_container_width=True)
+            else:
+                st.info("Gráfico disponível com 2+ dias de dados.")
 
-        # Legenda com média por SKU
-        legenda_html = '<div style="display:flex;flex-wrap:wrap;gap:12px;margin-top:4px;">'
-        for _, ms in media_sku.iterrows():
-            cor = cor_map.get(ms["SKU"], "#666")
-            legenda_html += (f'<div style="display:flex;align-items:center;gap:6px;">'
-                             f'<div style="width:10px;height:10px;border-radius:50%;background:{cor};opacity:.5;"></div>'
-                             f'<span style="font-size:12px;color:#64748B;font-weight:600;">'
-                             f'{ms["SKU"]} (média: {ms["Media"]:.1f}/dia)</span></div>')
-        legenda_html += '</div>'
-        st.markdown(legenda_html, unsafe_allow_html=True)
+            # Legenda com média por SKU
+            legenda_html = '<div style="display:flex;flex-wrap:wrap;gap:12px;margin-top:4px;">'
+            for _, ms in media_sku.iterrows():
+                cor = cor_map.get(ms["SKU"], "#666")
+                legenda_html += (f'<div style="display:flex;align-items:center;gap:6px;">'
+                                 f'<div style="width:10px;height:10px;border-radius:50%;background:{cor};opacity:.5;"></div>'
+                                 f'<span style="font-size:12px;color:#64748B;font-weight:600;">'
+                                 f'{ms["SKU"]} (média: {ms["Media"]:.1f}/dia)</span></div>')
+            legenda_html += '</div>'
+            st.markdown(legenda_html, unsafe_allow_html=True)
 
-        # Período selecionado
-        data_ini_str = pd.to_datetime(daily_agg["Dia"].min()).strftime("%d/%m/%Y")
-        data_fim_str = pd.to_datetime(daily_agg["Dia"].max()).strftime("%d/%m/%Y")
-        n_dias = (daily_agg["Dia"].max() - daily_agg["Dia"].min()).days + 1
-        st.markdown(f"""
+            # Período selecionado
+            data_ini_str = pd.to_datetime(daily_agg["Dia"].min()).strftime("%d/%m/%Y")
+            data_fim_str = pd.to_datetime(daily_agg["Dia"].max()).strftime("%d/%m/%Y")
+            n_dias = (daily_agg["Dia"].max() - daily_agg["Dia"].min()).days + 1
+            st.markdown(f"""
         <div style="margin-top:16px;display:flex;align-items:center;gap:12px;">
             <span style="font-size:13px;font-weight:700;color:#64748B;">Período selecionado:</span>
             <span style="background:#F8FAFC;border:1px solid #E2E8F0;border-radius:8px;
@@ -3766,276 +4047,276 @@ if st.session_state["aba_ativa"] == "financeiro":
         </div>
         """, unsafe_allow_html=True)
 
-        st.markdown('</div>', unsafe_allow_html=True)
-
-    st.markdown("<br>", unsafe_allow_html=True)
-
-    # ─── QUADRO COMPARATIVO SEMANAL (só quando filtro é mês completo) ───
-    import calendar as _cal_sw
-    try:
-        _df_dt = pd.to_datetime(date_from)
-        _dt_dt = pd.to_datetime(date_to)
-        _ult_ref = _cal_sw.monthrange(_df_dt.year, _df_dt.month)[1]
-        _eh_mes_completo_sw = (
-            _df_dt.year == _dt_dt.year and _df_dt.month == _dt_dt.month
-            and _df_dt.day == 1 and _dt_dt.day == _ult_ref
-        )
-    except Exception:
-        _eh_mes_completo_sw = False
-
-    if _eh_mes_completo_sw:
-        _ano_ref, _mes_num_ref = _df_dt.year, _df_dt.month
-        # Mês anterior
-        if _mes_num_ref == 1:
-            _ano_prev, _mes_prev = _ano_ref - 1, 12
-        else:
-            _ano_prev, _mes_prev = _ano_ref, _mes_num_ref - 1
-        _ultimo_prev = _cal_sw.monthrange(_ano_prev, _mes_prev)[1]
-        _from_prev = f"{_ano_prev}-{_mes_prev:02d}-01T00:00:00.000-03:00"
-        _to_prev   = f"{_ano_prev}-{_mes_prev:02d}-{_ultimo_prev:02d}T23:59:59.000-03:00"
-
-        with st.spinner("Buscando dados do mês anterior..."):
-            _orders_prev = get_orders(str(user_id), token, _from_prev, _to_prev)
-            _ship_ids_prev = tuple(sorted({o.get("shipping",{}).get("id") for o in _orders_prev if o.get("shipping",{}).get("id")}))
-            _shipinfo_prev = fetch_shipments_batch(_ship_ids_prev, token[-8:] if token else "", token)
-            _fretes_prev = {sid: info.get("cost", 0.0) for sid, info in _shipinfo_prev.items()}
-            _reimb_prev  = get_orders_reembolsados(_orders_prev)
-            _ids_dev_prev = tuple(sorted(str(o.get("id")) for o in _orders_prev
-                if o.get("status") == "cancelled" or str(o.get("id")) in _reimb_prev))
-            _custos_dev_prev = get_custos_devolucao(_ids_dev_prev, token[-8:] if token else "", token)
-            _df_raw_prev = parse_orders(_orders_prev, _fretes_prev, _reimb_prev,
-                                        _shipinfo_prev, _custos_dev_prev)
-            _aprov_prev  = _df_raw_prev[~_df_raw_prev["Cancelada"]] if not _df_raw_prev.empty else _df_raw_prev
-
-        # Função auxiliar: agrega faturamento e unidades por semana (dias 1-7, 8-14, 15-21, 22-fim)
-        def _agrega_semanas(df_aprov, ano, mes):
-            _ult_dia = _cal_sw.monthrange(ano, mes)[1]
-            _semanas = [
-                ("Semana 1", 1, 7),
-                ("Semana 2", 8, 14),
-                ("Semana 3", 15, 21),
-                ("Semana 4", 22, _ult_dia),
-            ]
-            _out = []
-            for _label, _di, _df_dia in _semanas:
-                if df_aprov.empty:
-                    _out.append({"label": _label, "di": _di, "df": _df_dia, "fat": 0.0, "qtd": 0})
-                    continue
-                _df_s = df_aprov[
-                    (df_aprov["Data"].dt.year == ano) &
-                    (df_aprov["Data"].dt.month == mes) &
-                    (df_aprov["Data"].dt.day >= _di) &
-                    (df_aprov["Data"].dt.day <= _df_dia)
-                ]
-                _fat = float(_df_s["Receita Bruta"].sum())
-                _qtd = int(_df_s["Quantidade"].sum()) if "Quantidade" in _df_s.columns else len(_df_s)
-                _out.append({"label": _label, "di": _di, "df": _df_dia, "fat": _fat, "qtd": _qtd})
-            return _out
-
-        _semanas_atual = _agrega_semanas(aprovadas, _ano_ref, _mes_num_ref)
-        _semanas_prev  = _agrega_semanas(_aprov_prev, _ano_prev, _mes_prev)
-
-        # Detecta se o mês de referência é o mês corrente (para marcar semana em curso)
-        import zoneinfo as _zi_sw
-        _tz_sw = _zi_sw.ZoneInfo("America/Sao_Paulo")
-        _hoje_sw = pd.Timestamp.now(_tz_sw).date()
-        _mes_ref_completo = (_hoje_sw.year, _hoje_sw.month) != (_ano_ref, _mes_num_ref)
-
-        _meses_pt_sw = ["","jan","fev","mar","abr","mai","jun","jul","ago","set","out","nov","dez"]
-        _rot_atual = f"{_meses_pt_sw[_mes_num_ref]}/{str(_ano_ref)[2:]}"
-        _rot_prev  = f"{_meses_pt_sw[_mes_prev]}/{str(_ano_prev)[2:]}"
-
-        # Monta os 4 cards
-        _cards_html = ""
-        for _s_at, _s_pr in zip(_semanas_atual, _semanas_prev):
-            _di, _df_dia = _s_at["di"], _s_at["df"]
-            _fat_at, _fat_pr = _s_at["fat"], _s_pr["fat"]
-            _qtd_at, _qtd_pr = _s_at["qtd"], _s_pr["qtd"]
-
-            _parcial = (not _mes_ref_completo) and (_di <= _hoje_sw.day <= _df_dia) and (_hoje_sw.month == _mes_num_ref)
-            _futura  = (not _mes_ref_completo) and (_hoje_sw.day < _di) and (_hoje_sw.month == _mes_num_ref)
-
-            if _fat_pr > 0 and not _parcial and not _futura:
-                _delta_fat = (_fat_at - _fat_pr) / _fat_pr * 100
-            else:
-                _delta_fat = None
-            if _qtd_pr > 0 and not _parcial and not _futura:
-                _delta_qtd = (_qtd_at - _qtd_pr) / _qtd_pr * 100
-            else:
-                _delta_qtd = None
-
-            if _parcial:
-                _border_c = "#FCD34D"; _bg_c = "#FFFBEB"
-                _badge_bg = "#F59E0B"; _badge_txt = "parcial"
-            elif _futura:
-                _border_c = "#E2E8F0"; _bg_c = "#F8FAFC"
-                _badge_bg = "#94A3B8"; _badge_txt = "próxima"
-            elif _delta_fat is None:
-                _border_c = "#E2E8F0"; _bg_c = "#F8FAFC"
-                _badge_bg = "#94A3B8"; _badge_txt = "sem dados"
-            elif _delta_fat >= 0:
-                _border_c = "#86EFAC"; _bg_c = "#F0FDF4"
-                _badge_bg = "#16A34A"; _badge_txt = ("▲ %.1f%%" % _delta_fat).replace(".",",")
-            else:
-                _border_c = "#FCA5A5"; _bg_c = "#FEF2F2"
-                _badge_bg = "#DC2626"; _badge_txt = ("▼ %.1f%%" % abs(_delta_fat)).replace(".",",")
-
-            _max_fat = max(_fat_at, _fat_pr, 1)
-            _flex_at = _fat_at / _max_fat if _max_fat > 0 else 0
-            _flex_pr = _fat_pr / _max_fat if _max_fat > 0 else 0
-
-            if _delta_qtd is None:
-                _delta_qtd_html = ""
-            elif _delta_qtd >= 0:
-                _delta_qtd_html = " · <span style='color:#16A34A;'>" + ("▲ %.1f%%" % _delta_qtd).replace(".",",") + "</span>"
-            else:
-                _delta_qtd_html = " · <span style='color:#DC2626;'>" + ("▼ %.1f%%" % abs(_delta_qtd)).replace(".",",") + "</span>"
-
-            _cards_html += (
-                f"<div style='border:1px solid {_border_c};background:{_bg_c};border-radius:12px;padding:14px 14px 12px;'>"
-                f"<div style='display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;'>"
-                f"<div><div style='font-size:13px;font-weight:800;color:#0F172A;'>{_s_at['label']}</div>"
-                f"<div style='font-size:10px;color:#64748B;margin-top:1px;'>{_di:02d}–{_df_dia:02d} {_meses_pt_sw[_mes_num_ref]}</div></div>"
-                f"<div style='background:{_badge_bg};color:white;font-size:10px;font-weight:700;padding:3px 8px;border-radius:99px;white-space:nowrap;'>{_badge_txt}</div>"
-                f"</div>"
-                f"<div style='margin-bottom:10px;'>"
-                f"<div style='font-size:10px;color:#64748B;text-transform:uppercase;letter-spacing:.3px;margin-bottom:3px;'>Faturamento</div>"
-                f"<div style='font-size:16px;font-weight:800;color:#0F172A;'>R$ {_fat_at:,.0f}</div>"
-                f"<div style='display:flex;gap:2px;height:4px;margin-top:6px;'>"
-                f"<div style='flex:{_flex_at:.3f};background:#7C3AED;border-radius:2px;min-width:2px;'></div>"
-                f"<div style='flex:{_flex_pr:.3f};background:#CBD5E1;border-radius:2px;min-width:2px;'></div>"
-                f"</div>"
-                f"<div style='font-size:10px;color:#94A3B8;margin-top:3px;'>vs R$ {_fat_pr:,.0f}</div>"
-                f"</div>"
-                f"<div>"
-                f"<div style='font-size:10px;color:#64748B;text-transform:uppercase;letter-spacing:.3px;margin-bottom:3px;'>Unidades</div>"
-                f"<div style='font-size:16px;font-weight:800;color:#0F172A;'>{_qtd_at}</div>"
-                f"<div style='font-size:10px;color:#94A3B8;margin-top:2px;'>vs {_qtd_pr}{_delta_qtd_html}</div>"
-                f"</div>"
-                f"</div>"
-            )
-
-        _fat_tot_at = sum(s["fat"] for s in _semanas_atual)
-        _fat_tot_pr = sum(s["fat"] for s in _semanas_prev)
-        _qtd_tot_at = sum(s["qtd"] for s in _semanas_atual)
-        _qtd_tot_pr = sum(s["qtd"] for s in _semanas_prev)
-        _d_fat_tot = ((_fat_tot_at - _fat_tot_pr) / _fat_tot_pr * 100) if _fat_tot_pr > 0 else None
-        _d_qtd_tot = ((_qtd_tot_at - _qtd_tot_pr) / _qtd_tot_pr * 100) if _qtd_tot_pr > 0 else None
-
-        def _fmt_delta(d):
-            if d is None:
-                return "<span style='color:#94A3B8;'>—</span>"
-            if d >= 0:
-                return "<span style='color:#16A34A; font-weight:700;'>" + ("▲ %.1f%%" % d).replace(".",",") + "</span>"
-            return "<span style='color:#DC2626; font-weight:700;'>" + ("▼ %.1f%%" % abs(d)).replace(".",",") + "</span>"
-
-        st.markdown(
-            "<div style='background:white;border:0.5px solid #E2E8F0;border-radius:12px;padding:20px 22px;'>"
-            "<div style='display:flex;justify-content:space-between;align-items:baseline;margin-bottom:20px;'>"
-            "<div>"
-            "<div style='font-size:15px;font-weight:800;color:#0F172A;'>Comparativo semanal</div>"
-            f"<div style='font-size:12px;color:#64748B;margin-top:2px;'>{_rot_atual} <span style='color:#CBD5E1;'>·</span> vs mesma semana de {_rot_prev}</div>"
-            "</div>"
-            "<div style='display:flex;gap:16px;font-size:11px;color:#64748B;'>"
-            "<span style='display:flex;align-items:center;gap:4px;'><span style='width:8px;height:8px;border-radius:2px;background:#7C3AED;'></span>atual</span>"
-            "<span style='display:flex;align-items:center;gap:4px;'><span style='width:8px;height:8px;border-radius:2px;background:#CBD5E1;'></span>anterior</span>"
-            "</div>"
-            "</div>"
-            "<div style='display:grid;grid-template-columns:repeat(4,1fr);gap:12px;'>"
-            f"{_cards_html}"
-            "</div>"
-            "<div style='margin-top:14px;background:#F8FAFC;border-radius:10px;padding:14px 16px;display:grid;grid-template-columns:1fr 1fr 1fr;gap:16px;align-items:center;'>"
-            "<div>"
-            "<div style='font-size:11px;color:#64748B;text-transform:uppercase;letter-spacing:.3px;'>Total do mês</div>"
-            f"<div style='font-size:11px;color:#94A3B8;margin-top:1px;'>{_rot_atual}</div>"
-            "</div>"
-            "<div>"
-            f"<div style='font-size:16px;font-weight:800;color:#0F172A;'>R$ {_fat_tot_at:,.0f}</div>"
-            f"<div style='font-size:10px;color:#94A3B8;'>vs R$ {_fat_tot_pr:,.0f} · {_fmt_delta(_d_fat_tot)}</div>"
-            "</div>"
-            "<div>"
-            f"<div style='font-size:16px;font-weight:800;color:#0F172A;'>{_qtd_tot_at} unid.</div>"
-            f"<div style='font-size:10px;color:#94A3B8;'>vs {_qtd_tot_pr} · {_fmt_delta(_d_qtd_tot)}</div>"
-            "</div>"
-            "</div>"
-            "</div>",
-            unsafe_allow_html=True
-        )
+            st.markdown('</div>', unsafe_allow_html=True)
 
         st.markdown("<br>", unsafe_allow_html=True)
-    # ─── FIM QUADRO COMPARATIVO SEMANAL ───
 
-    # GRÁFICO LUCRO POR DIA — gradiente verde + label de média
-    st.markdown('<div class="card">', unsafe_allow_html=True)
-    st.markdown('<div class="small-title">Lucro real por dia (R$)</div><br>', unsafe_allow_html=True)
-    if len(daily_agg) > 1:
-        # Adiciona margem média ao daily_agg para tooltip
-        daily_agg["Margem"] = (daily_agg["Lucro"] / daily_agg["Receita"].replace(0,1) * 100).round(1)
-        area_lucro = alt.Chart(daily_agg).mark_area(
-            interpolate="monotone",
-            color=alt.Gradient(gradient="linear",
-                stops=[alt.GradientStop(color="#16A34A44",offset=0),
-                       alt.GradientStop(color="#16A34A00",offset=1)],
-                x1=1,x2=1,y1=1,y2=0)
-        ).encode(x=alt.X("Dia:T",title=None), y=alt.Y("Lucro:Q",title=None))
+        # ─── QUADRO COMPARATIVO SEMANAL (só quando filtro é mês completo) ───
+        import calendar as _cal_sw
+        try:
+            _df_dt = pd.to_datetime(date_from)
+            _dt_dt = pd.to_datetime(date_to)
+            _ult_ref = _cal_sw.monthrange(_df_dt.year, _df_dt.month)[1]
+            _eh_mes_completo_sw = (
+                _df_dt.year == _dt_dt.year and _df_dt.month == _dt_dt.month
+                and _df_dt.day == 1 and _dt_dt.day == _ult_ref
+            )
+        except Exception:
+            _eh_mes_completo_sw = False
 
-        linha_lucro = alt.Chart(daily_agg).mark_line(
-            interpolate="monotone", color="#16A34A", strokeWidth=3
-        ).encode(x="Dia:T", y="Lucro:Q")
+        if _eh_mes_completo_sw:
+            _ano_ref, _mes_num_ref = _df_dt.year, _df_dt.month
+            # Mês anterior
+            if _mes_num_ref == 1:
+                _ano_prev, _mes_prev = _ano_ref - 1, 12
+            else:
+                _ano_prev, _mes_prev = _ano_ref, _mes_num_ref - 1
+            _ultimo_prev = _cal_sw.monthrange(_ano_prev, _mes_prev)[1]
+            _from_prev = f"{_ano_prev}-{_mes_prev:02d}-01T00:00:00.000-03:00"
+            _to_prev   = f"{_ano_prev}-{_mes_prev:02d}-{_ultimo_prev:02d}T23:59:59.000-03:00"
 
-        pontos_lucro = alt.Chart(daily_agg).mark_point(filled=True, size=80).encode(
-            x=alt.X("Dia:T",title=None), y=alt.Y("Lucro:Q",title=None),
-            color=alt.Color("Cor:N", scale=alt.Scale(domain=["Acima","Abaixo"],
-                            range=["#16A34A","#EF4444"]),
-                            legend=alt.Legend(title="vs Média",
-                                labelExpr="datum.label === 'Acima' ? '▲ Acima' : '▼ Abaixo'",
-                                orient="top-right")),
-            tooltip=[alt.Tooltip("Dia:T",title="Data",format="%d/%m/%Y"),
-                     alt.Tooltip("Lucro:Q",title="Lucro R$",format=",.2f"),
-                     alt.Tooltip("Receita:Q",title="Receita R$",format=",.2f"),
-                     alt.Tooltip("Quantidade:Q",title="Qtd vendida",format=",.0f"),
-                     alt.Tooltip("Margem:Q",title="Margem média %",format=".1f")])
+            with st.spinner("Buscando dados do mês anterior..."):
+                _orders_prev = get_orders(str(user_id), token, _from_prev, _to_prev)
+                _ship_ids_prev = tuple(sorted({o.get("shipping",{}).get("id") for o in _orders_prev if o.get("shipping",{}).get("id")}))
+                _shipinfo_prev = fetch_shipments_batch(_ship_ids_prev, token[-8:] if token else "", token)
+                _fretes_prev = {sid: info.get("cost", 0.0) for sid, info in _shipinfo_prev.items()}
+                _reimb_prev  = get_orders_reembolsados(_orders_prev)
+                _ids_dev_prev = tuple(sorted(str(o.get("id")) for o in _orders_prev
+                    if o.get("status") == "cancelled" or str(o.get("id")) in _reimb_prev))
+                _custos_dev_prev = get_custos_devolucao(_ids_dev_prev, token[-8:] if token else "", token)
+                _df_raw_prev = parse_orders(_orders_prev, _fretes_prev, _reimb_prev,
+                                            _shipinfo_prev, _custos_dev_prev)
+                _aprov_prev  = _df_raw_prev[~_df_raw_prev["Cancelada"]] if not _df_raw_prev.empty else _df_raw_prev
 
-        media_rule = alt.Chart(pd.DataFrame({"media":[media_lucro]})).mark_rule(
-            color="#94A3B8", strokeDash=[6,4], strokeWidth=1.5
-        ).encode(y=alt.Y("media:Q"),
-                 tooltip=[alt.Tooltip("media:Q",title="Média do período R$",format=",.2f")])
+            # Função auxiliar: agrega faturamento e unidades por semana (dias 1-7, 8-14, 15-21, 22-fim)
+            def _agrega_semanas(df_aprov, ano, mes):
+                _ult_dia = _cal_sw.monthrange(ano, mes)[1]
+                _semanas = [
+                    ("Semana 1", 1, 7),
+                    ("Semana 2", 8, 14),
+                    ("Semana 3", 15, 21),
+                    ("Semana 4", 22, _ult_dia),
+                ]
+                _out = []
+                for _label, _di, _df_dia in _semanas:
+                    if df_aprov.empty:
+                        _out.append({"label": _label, "di": _di, "df": _df_dia, "fat": 0.0, "qtd": 0})
+                        continue
+                    _df_s = df_aprov[
+                        (df_aprov["Data"].dt.year == ano) &
+                        (df_aprov["Data"].dt.month == mes) &
+                        (df_aprov["Data"].dt.day >= _di) &
+                        (df_aprov["Data"].dt.day <= _df_dia)
+                    ]
+                    _fat = float(_df_s["Receita Bruta"].sum())
+                    _qtd = int(_df_s["Quantidade"].sum()) if "Quantidade" in _df_s.columns else len(_df_s)
+                    _out.append({"label": _label, "di": _di, "df": _df_dia, "fat": _fat, "qtd": _qtd})
+                return _out
 
-        media_text = alt.Chart(pd.DataFrame({
-            "media":[media_lucro], "Dia":[daily_agg["Dia"].max()]
-        })).mark_text(align="right", dy=-8, fontSize=11, fontWeight=700, color="#64748B").encode(
-            x=alt.X("Dia:T"), y=alt.Y("media:Q"),
-            text=alt.value(f"Média: R$ {media_lucro:,.0f}")
-        )
+            _semanas_atual = _agrega_semanas(aprovadas, _ano_ref, _mes_num_ref)
+            _semanas_prev  = _agrega_semanas(_aprov_prev, _ano_prev, _mes_prev)
 
-        st.altair_chart(
-            (area_lucro + linha_lucro + pontos_lucro + media_rule + media_text).properties(height=300),
-            use_container_width=True
-        )
-    else:
-        st.info("Gráfico disponível com 2+ dias de dados.")
-    st.markdown('</div>', unsafe_allow_html=True)
+            # Detecta se o mês de referência é o mês corrente (para marcar semana em curso)
+            import zoneinfo as _zi_sw
+            _tz_sw = _zi_sw.ZoneInfo("America/Sao_Paulo")
+            _hoje_sw = pd.Timestamp.now(_tz_sw).date()
+            _mes_ref_completo = (_hoje_sw.year, _hoje_sw.month) != (_ano_ref, _mes_num_ref)
 
-    # MARGEM PONDERADA POR SKU
-    st.markdown('<div class="card">', unsafe_allow_html=True)
-    st.markdown('<div class="small-title">Margem ponderada por SKU</div>', unsafe_allow_html=True)
-    st.markdown(f'<div class="muted">Faturamento, participação e margem ponderada — {label_periodo}</div><br>', unsafe_allow_html=True)
+            _meses_pt_sw = ["","jan","fev","mar","abr","mai","jun","jul","ago","set","out","nov","dez"]
+            _rot_atual = f"{_meses_pt_sw[_mes_num_ref]}/{str(_ano_ref)[2:]}"
+            _rot_prev  = f"{_meses_pt_sw[_mes_prev]}/{str(_ano_prev)[2:]}"
 
-    pond = aprovadas.copy()
-    sku_pond = pond.groupby("SKU").agg(
-        Vendas=("Venda","count"),
-        Unidades=("Quantidade","sum"),
-        Receita=("Receita Bruta","sum"),
-        Lucro=("Lucro","sum"),
-    ).reset_index()
-    sku_pond["Margem %"]      = (sku_pond["Lucro"] / sku_pond["Receita"].replace(0,1) * 100).round(2)
-    sku_pond["Participação %"]= (sku_pond["Receita"] / sku_pond["Receita"].sum() * 100).round(1)
-    sku_pond = sku_pond.sort_values("Receita", ascending=False).reset_index(drop=True)
+            # Monta os 4 cards
+            _cards_html = ""
+            for _s_at, _s_pr in zip(_semanas_atual, _semanas_prev):
+                _di, _df_dia = _s_at["di"], _s_at["df"]
+                _fat_at, _fat_pr = _s_at["fat"], _s_pr["fat"]
+                _qtd_at, _qtd_pr = _s_at["qtd"], _s_pr["qtd"]
 
-    for _, sr in sku_pond.iterrows():
-        cor_m = "#16A34A" if sr["Margem %"] >= 15 else "#B45309" if sr["Margem %"] >= 8 else "#DC2626"
-        bar_w = min(int(sr["Participação %"] * 3), 100)
-        st.markdown(f"""
+                _parcial = (not _mes_ref_completo) and (_di <= _hoje_sw.day <= _df_dia) and (_hoje_sw.month == _mes_num_ref)
+                _futura  = (not _mes_ref_completo) and (_hoje_sw.day < _di) and (_hoje_sw.month == _mes_num_ref)
+
+                if _fat_pr > 0 and not _parcial and not _futura:
+                    _delta_fat = (_fat_at - _fat_pr) / _fat_pr * 100
+                else:
+                    _delta_fat = None
+                if _qtd_pr > 0 and not _parcial and not _futura:
+                    _delta_qtd = (_qtd_at - _qtd_pr) / _qtd_pr * 100
+                else:
+                    _delta_qtd = None
+
+                if _parcial:
+                    _border_c = "#FCD34D"; _bg_c = "#FFFBEB"
+                    _badge_bg = "#F59E0B"; _badge_txt = "parcial"
+                elif _futura:
+                    _border_c = "#E2E8F0"; _bg_c = "#F8FAFC"
+                    _badge_bg = "#94A3B8"; _badge_txt = "próxima"
+                elif _delta_fat is None:
+                    _border_c = "#E2E8F0"; _bg_c = "#F8FAFC"
+                    _badge_bg = "#94A3B8"; _badge_txt = "sem dados"
+                elif _delta_fat >= 0:
+                    _border_c = "#86EFAC"; _bg_c = "#F0FDF4"
+                    _badge_bg = "#16A34A"; _badge_txt = ("▲ %.1f%%" % _delta_fat).replace(".",",")
+                else:
+                    _border_c = "#FCA5A5"; _bg_c = "#FEF2F2"
+                    _badge_bg = "#DC2626"; _badge_txt = ("▼ %.1f%%" % abs(_delta_fat)).replace(".",",")
+
+                _max_fat = max(_fat_at, _fat_pr, 1)
+                _flex_at = _fat_at / _max_fat if _max_fat > 0 else 0
+                _flex_pr = _fat_pr / _max_fat if _max_fat > 0 else 0
+
+                if _delta_qtd is None:
+                    _delta_qtd_html = ""
+                elif _delta_qtd >= 0:
+                    _delta_qtd_html = " · <span style='color:#16A34A;'>" + ("▲ %.1f%%" % _delta_qtd).replace(".",",") + "</span>"
+                else:
+                    _delta_qtd_html = " · <span style='color:#DC2626;'>" + ("▼ %.1f%%" % abs(_delta_qtd)).replace(".",",") + "</span>"
+
+                _cards_html += (
+                    f"<div style='border:1px solid {_border_c};background:{_bg_c};border-radius:12px;padding:14px 14px 12px;'>"
+                    f"<div style='display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;'>"
+                    f"<div><div style='font-size:13px;font-weight:800;color:#0F172A;'>{_s_at['label']}</div>"
+                    f"<div style='font-size:10px;color:#64748B;margin-top:1px;'>{_di:02d}–{_df_dia:02d} {_meses_pt_sw[_mes_num_ref]}</div></div>"
+                    f"<div style='background:{_badge_bg};color:white;font-size:10px;font-weight:700;padding:3px 8px;border-radius:99px;white-space:nowrap;'>{_badge_txt}</div>"
+                    f"</div>"
+                    f"<div style='margin-bottom:10px;'>"
+                    f"<div style='font-size:10px;color:#64748B;text-transform:uppercase;letter-spacing:.3px;margin-bottom:3px;'>Faturamento</div>"
+                    f"<div style='font-size:16px;font-weight:800;color:#0F172A;'>R$ {_fat_at:,.0f}</div>"
+                    f"<div style='display:flex;gap:2px;height:4px;margin-top:6px;'>"
+                    f"<div style='flex:{_flex_at:.3f};background:#7C3AED;border-radius:2px;min-width:2px;'></div>"
+                    f"<div style='flex:{_flex_pr:.3f};background:#CBD5E1;border-radius:2px;min-width:2px;'></div>"
+                    f"</div>"
+                    f"<div style='font-size:10px;color:#94A3B8;margin-top:3px;'>vs R$ {_fat_pr:,.0f}</div>"
+                    f"</div>"
+                    f"<div>"
+                    f"<div style='font-size:10px;color:#64748B;text-transform:uppercase;letter-spacing:.3px;margin-bottom:3px;'>Unidades</div>"
+                    f"<div style='font-size:16px;font-weight:800;color:#0F172A;'>{_qtd_at}</div>"
+                    f"<div style='font-size:10px;color:#94A3B8;margin-top:2px;'>vs {_qtd_pr}{_delta_qtd_html}</div>"
+                    f"</div>"
+                    f"</div>"
+                )
+
+            _fat_tot_at = sum(s["fat"] for s in _semanas_atual)
+            _fat_tot_pr = sum(s["fat"] for s in _semanas_prev)
+            _qtd_tot_at = sum(s["qtd"] for s in _semanas_atual)
+            _qtd_tot_pr = sum(s["qtd"] for s in _semanas_prev)
+            _d_fat_tot = ((_fat_tot_at - _fat_tot_pr) / _fat_tot_pr * 100) if _fat_tot_pr > 0 else None
+            _d_qtd_tot = ((_qtd_tot_at - _qtd_tot_pr) / _qtd_tot_pr * 100) if _qtd_tot_pr > 0 else None
+
+            def _fmt_delta(d):
+                if d is None:
+                    return "<span style='color:#94A3B8;'>—</span>"
+                if d >= 0:
+                    return "<span style='color:#16A34A; font-weight:700;'>" + ("▲ %.1f%%" % d).replace(".",",") + "</span>"
+                return "<span style='color:#DC2626; font-weight:700;'>" + ("▼ %.1f%%" % abs(d)).replace(".",",") + "</span>"
+
+            st.markdown(
+                "<div style='background:white;border:0.5px solid #E2E8F0;border-radius:12px;padding:20px 22px;'>"
+                "<div style='display:flex;justify-content:space-between;align-items:baseline;margin-bottom:20px;'>"
+                "<div>"
+                "<div style='font-size:15px;font-weight:800;color:#0F172A;'>Comparativo semanal</div>"
+                f"<div style='font-size:12px;color:#64748B;margin-top:2px;'>{_rot_atual} <span style='color:#CBD5E1;'>·</span> vs mesma semana de {_rot_prev}</div>"
+                "</div>"
+                "<div style='display:flex;gap:16px;font-size:11px;color:#64748B;'>"
+                "<span style='display:flex;align-items:center;gap:4px;'><span style='width:8px;height:8px;border-radius:2px;background:#7C3AED;'></span>atual</span>"
+                "<span style='display:flex;align-items:center;gap:4px;'><span style='width:8px;height:8px;border-radius:2px;background:#CBD5E1;'></span>anterior</span>"
+                "</div>"
+                "</div>"
+                "<div style='display:grid;grid-template-columns:repeat(4,1fr);gap:12px;'>"
+                f"{_cards_html}"
+                "</div>"
+                "<div style='margin-top:14px;background:#F8FAFC;border-radius:10px;padding:14px 16px;display:grid;grid-template-columns:1fr 1fr 1fr;gap:16px;align-items:center;'>"
+                "<div>"
+                "<div style='font-size:11px;color:#64748B;text-transform:uppercase;letter-spacing:.3px;'>Total do mês</div>"
+                f"<div style='font-size:11px;color:#94A3B8;margin-top:1px;'>{_rot_atual}</div>"
+                "</div>"
+                "<div>"
+                f"<div style='font-size:16px;font-weight:800;color:#0F172A;'>R$ {_fat_tot_at:,.0f}</div>"
+                f"<div style='font-size:10px;color:#94A3B8;'>vs R$ {_fat_tot_pr:,.0f} · {_fmt_delta(_d_fat_tot)}</div>"
+                "</div>"
+                "<div>"
+                f"<div style='font-size:16px;font-weight:800;color:#0F172A;'>{_qtd_tot_at} unid.</div>"
+                f"<div style='font-size:10px;color:#94A3B8;'>vs {_qtd_tot_pr} · {_fmt_delta(_d_qtd_tot)}</div>"
+                "</div>"
+                "</div>"
+                "</div>",
+                unsafe_allow_html=True
+            )
+
+            st.markdown("<br>", unsafe_allow_html=True)
+        # ─── FIM QUADRO COMPARATIVO SEMANAL ───
+
+        # GRÁFICO LUCRO POR DIA — gradiente verde + label de média
+        st.markdown('<div class="card">', unsafe_allow_html=True)
+        st.markdown('<div class="small-title">Lucro real por dia (R$)</div><br>', unsafe_allow_html=True)
+        if len(daily_agg) > 1:
+            # Adiciona margem média ao daily_agg para tooltip
+            daily_agg["Margem"] = (daily_agg["Lucro"] / daily_agg["Receita"].replace(0,1) * 100).round(1)
+            area_lucro = alt.Chart(daily_agg).mark_area(
+                interpolate="monotone",
+                color=alt.Gradient(gradient="linear",
+                    stops=[alt.GradientStop(color="#16A34A44",offset=0),
+                           alt.GradientStop(color="#16A34A00",offset=1)],
+                    x1=1,x2=1,y1=1,y2=0)
+            ).encode(x=alt.X("Dia:T",title=None), y=alt.Y("Lucro:Q",title=None))
+
+            linha_lucro = alt.Chart(daily_agg).mark_line(
+                interpolate="monotone", color="#16A34A", strokeWidth=3
+            ).encode(x="Dia:T", y="Lucro:Q")
+
+            pontos_lucro = alt.Chart(daily_agg).mark_point(filled=True, size=80).encode(
+                x=alt.X("Dia:T",title=None), y=alt.Y("Lucro:Q",title=None),
+                color=alt.Color("Cor:N", scale=alt.Scale(domain=["Acima","Abaixo"],
+                                range=["#16A34A","#EF4444"]),
+                                legend=alt.Legend(title="vs Média",
+                                    labelExpr="datum.label === 'Acima' ? '▲ Acima' : '▼ Abaixo'",
+                                    orient="top-right")),
+                tooltip=[alt.Tooltip("Dia:T",title="Data",format="%d/%m/%Y"),
+                         alt.Tooltip("Lucro:Q",title="Lucro R$",format=",.2f"),
+                         alt.Tooltip("Receita:Q",title="Receita R$",format=",.2f"),
+                         alt.Tooltip("Quantidade:Q",title="Qtd vendida",format=",.0f"),
+                         alt.Tooltip("Margem:Q",title="Margem média %",format=".1f")])
+
+            media_rule = alt.Chart(pd.DataFrame({"media":[media_lucro]})).mark_rule(
+                color="#94A3B8", strokeDash=[6,4], strokeWidth=1.5
+            ).encode(y=alt.Y("media:Q"),
+                     tooltip=[alt.Tooltip("media:Q",title="Média do período R$",format=",.2f")])
+
+            media_text = alt.Chart(pd.DataFrame({
+                "media":[media_lucro], "Dia":[daily_agg["Dia"].max()]
+            })).mark_text(align="right", dy=-8, fontSize=11, fontWeight=700, color="#64748B").encode(
+                x=alt.X("Dia:T"), y=alt.Y("media:Q"),
+                text=alt.value(f"Média: R$ {media_lucro:,.0f}")
+            )
+
+            st.altair_chart(
+                (area_lucro + linha_lucro + pontos_lucro + media_rule + media_text).properties(height=300),
+                use_container_width=True
+            )
+        else:
+            st.info("Gráfico disponível com 2+ dias de dados.")
+        st.markdown('</div>', unsafe_allow_html=True)
+
+        # MARGEM PONDERADA POR SKU
+        st.markdown('<div class="card">', unsafe_allow_html=True)
+        st.markdown('<div class="small-title">Margem ponderada por SKU</div>', unsafe_allow_html=True)
+        st.markdown(f'<div class="muted">Faturamento, participação e margem ponderada — {label_periodo}</div><br>', unsafe_allow_html=True)
+
+        pond = aprovadas.copy()
+        sku_pond = pond.groupby("SKU").agg(
+            Vendas=("Venda","count"),
+            Unidades=("Quantidade","sum"),
+            Receita=("Receita Bruta","sum"),
+            Lucro=("Lucro","sum"),
+        ).reset_index()
+        sku_pond["Margem %"]      = (sku_pond["Lucro"] / sku_pond["Receita"].replace(0,1) * 100).round(2)
+        sku_pond["Participação %"]= (sku_pond["Receita"] / sku_pond["Receita"].sum() * 100).round(1)
+        sku_pond = sku_pond.sort_values("Receita", ascending=False).reset_index(drop=True)
+
+        for _, sr in sku_pond.iterrows():
+            cor_m = "#16A34A" if sr["Margem %"] >= 15 else "#B45309" if sr["Margem %"] >= 8 else "#DC2626"
+            bar_w = min(int(sr["Participação %"] * 3), 100)
+            st.markdown(f"""
         <div style="display:flex;align-items:center;gap:16px;padding:12px 0;border-bottom:1px solid #F1F5F9;">
             <div style="min-width:70px;font-weight:900;color:#7C3AED;font-size:15px;">{sr['SKU']}</div>
             <div style="flex:1;">
@@ -4062,54 +4343,67 @@ if st.session_state["aba_ativa"] == "financeiro":
                 </span>
             </div>
         </div>""", unsafe_allow_html=True)
-    st.markdown('</div>', unsafe_allow_html=True)
+        st.markdown('</div>', unsafe_allow_html=True)
 
-    # TABELA DE PEDIDOS DETALHADOS — dentro de expander
-    st.markdown('<div class="card">', unsafe_allow_html=True)
+        # TABELA DE PEDIDOS DETALHADOS — dentro de expander
+        st.markdown('<div class="card">', unsafe_allow_html=True)
 
-    fat_total = aprovadas["Receita Bruta"].sum() or 1
+        fat_total = aprovadas["Receita Bruta"].sum() or 1
 
-    def badge(valor, total, bg, txt):
-        pct = abs(valor/total*100) if total else 0
-        return (f'<span style="font-weight:700;">R$ {valor:,.2f}</span> '
-                f'<span style="background:{bg};color:{txt};border-radius:999px;'
-                f'padding:2px 7px;font-size:11px;font-weight:800;">{pct:.0f}%</span>')
+        def badge(valor, total, bg, txt):
+            pct = abs(valor/total*100) if total else 0
+            return (f'<span style="font-weight:700;">R$ {valor:,.2f}</span> '
+                    f'<span style="background:{bg};color:{txt};border-radius:999px;'
+                    f'padding:2px 7px;font-size:11px;font-weight:800;">{pct:.0f}%</span>')
 
-    def margem_badge(pct, lucro=None):
-        bg  = "#DCFCE7" if pct>=15 else "#FEF9C3" if pct>=8 else "#FEE2E2"
-        txt = "#15803D" if pct>=15 else "#854D0E" if pct>=8 else "#DC2626"
-        lucro_str = f'<span style="font-weight:700;color:{txt};">R$ {lucro:,.2f}</span> ' if lucro is not None else ""
-        return (f'{lucro_str}'
-                f'<span style="background:{bg};color:{txt};border-radius:999px;'
-                f'padding:2px 9px;font-size:12px;font-weight:800;">{pct:.1f}%</span>')
+        def margem_badge(pct, lucro=None):
+            bg  = "#DCFCE7" if pct>=15 else "#FEF9C3" if pct>=8 else "#FEE2E2"
+            txt = "#15803D" if pct>=15 else "#854D0E" if pct>=8 else "#DC2626"
+            lucro_str = f'<span style="font-weight:700;color:{txt};">R$ {lucro:,.2f}</span> ' if lucro is not None else ""
+            return (f'{lucro_str}'
+                    f'<span style="background:{bg};color:{txt};border-radius:999px;'
+                    f'padding:2px 9px;font-size:12px;font-weight:800;">{pct:.1f}%</span>')
 
-    def status_icon(s):
-        return {"paid":"🚚","cancelled":"❌"}.get(s,"⏳")
+        def status_icon(s):
+            return {"paid":"🚚","cancelled":"❌"}.get(s,"⏳")
 
-    corr_map = {r: v for r, v in load_correcoes(str(user_id)).items()}
+        corr_map = {r: v for r, v in load_correcoes(str(user_id)).items()}
 
-    linhas = ""
-    for _, row in df.iterrows():
-        cancelada = row["Cancelada"]
-        devolvida = row.get("Categoria") == "devolvida"
-        bg_row    = "#FFF5F5" if cancelada else "white"
-        rec       = row["Receita Bruta"]
-        corrigido = row.get("Corrigido", False)
-        fifo_flag = row.get("FIFO", False)
+        linhas_detalhadas = []
+        linhas = ""
+        for _, row in df.iterrows():
+            cancelada = row["Cancelada"]
+            devolvida = row.get("Categoria") == "devolvida"
+            status_frete_reverso = row.get("Situação frete reverso", "")
+            frete_reverso_original = float(row.get("Frete reverso original", 0) or 0)
+            if status_frete_reverso == "reembolsado":
+                frete_reverso_html = (f'<span style="color:#2563EB;font-weight:800;">'
+                                      f'Reembolsado · R$ {frete_reverso_original:,.2f}</span>')
+            elif status_frete_reverso == "cobrado":
+                frete_reverso_html = (f'<span style="color:#DC2626;font-weight:800;">'
+                                      f'Reverso · R$ {float(row["Frete"]):,.2f}</span>')
+            elif status_frete_reverso == "gratis":
+                frete_reverso_html = '<span style="color:#16A34A;font-weight:800;">Grátis · R$ 0,00</span>'
+            else:
+                frete_reverso_html = '<span style="color:#B45309;font-weight:800;">Custo não confirmado</span>'
+            bg_row    = "#FFF5F5" if cancelada else "white"
+            rec       = row["Receita Bruta"]
+            corrigido = row.get("Corrigido", False)
+            fifo_flag = row.get("FIFO", False)
 
-        tag_custo = ""
-        if corrigido:
-            tag_custo = '<span style="background:#FEF3C7;color:#92400E;border-radius:4px;padding:1px 5px;font-size:10px;font-weight:700;">CORRIGIDO</span> '
-        elif fifo_flag:
-            tag_custo = '<span style="background:#EDE9FE;color:#5B21B6;border-radius:4px;padding:1px 5px;font-size:10px;font-weight:700;">FIFO</span> '
+            tag_custo = ""
+            if corrigido:
+                tag_custo = '<span style="background:#FEF3C7;color:#92400E;border-radius:4px;padding:1px 5px;font-size:10px;font-weight:700;">CORRIGIDO</span> '
+            elif fifo_flag:
+                tag_custo = '<span style="background:#EDE9FE;color:#5B21B6;border-radius:4px;padding:1px 5px;font-size:10px;font-weight:700;">FIFO</span> '
 
-        linhas += f"""<tr style="background:{bg_row};border-bottom:1px solid #F1F5F9;">
+            linha_html = f"""<tr style="background:{bg_row};border-bottom:1px solid #F1F5F9;">
             <td style="padding:10px 8px;font-weight:800;color:#7C3AED;white-space:nowrap;">{row['SKU']}</td>
             <td style="padding:10px 8px;color:#64748B;font-size:13px;white-space:nowrap;">{pd.to_datetime(row['Data']).strftime('%d/%m/%Y %H:%M')}</td>
             <td style="padding:10px 8px;font-size:18px;text-align:center;">{status_icon(row['Status'])}</td>
             <td style="padding:10px 8px;text-align:center;font-weight:700;">{int(row['Quantidade'])}</td>
             <td style="padding:10px 8px;font-weight:700;">{badge(rec, fat_total,'#DCFCE7','#15803D')}</td>
-            <td style="padding:10px 8px;">{('<span style="color:#16A34A;font-weight:800;">Grátis · R$ 0,00</span>' if float(row['Frete']) == 0 else '<span style="color:#DC2626;font-weight:800;">Reverso · R$ ' + f'{float(row["Frete"]):,.2f}' + '</span>') if devolvida else ('–' if cancelada else badge(row['Frete'], rec,'#DBEAFE','#1D4ED8'))}</td>
+            <td style="padding:10px 8px;">{frete_reverso_html if devolvida else ('–' if cancelada else badge(row['Frete'], rec,'#DBEAFE','#1D4ED8'))}</td>
             <td style="padding:10px 8px;">{'–' if cancelada else badge(row['Taxas ML'], rec,'#FEF3C7','#B45309')}</td>
             <td style="padding:10px 8px;">{'–' if cancelada else f'{tag_custo}{badge(row["Custo Total"], rec, "#EDE9FE","#6D28D9")}'}</td>
             <td style="padding:10px 8px;">{'–' if cancelada else badge(row['Imposto'], rec,'#F1F5F9','#475569')}</td>
@@ -4117,7 +4411,9 @@ if st.session_state["aba_ativa"] == "financeiro":
             <td style="padding:10px 8px;color:#94A3B8;font-size:12px;white-space:nowrap;">{row['Venda']}</td>
         </tr>"""
 
-    tabela_html = f"""<div style="overflow-x:auto;">
+            linhas_detalhadas.append(linha_html)
+
+        tabela_html = f"""<div style="overflow-x:auto;">
     <table style="width:100%;border-collapse:collapse;font-family:'Inter',sans-serif;font-size:13px;">
         <thead><tr style="background:#F8FAFC;border-bottom:2px solid #E2E8F0;">
             <th style="padding:10px 8px;text-align:left;color:#64748B;font-size:11px;font-weight:800;text-transform:uppercase;">SKU</th>
@@ -4135,178 +4431,218 @@ if st.session_state["aba_ativa"] == "financeiro":
         <tbody>{linhas}</tbody>
     </table></div>"""
 
-    with st.expander(f"🧾 Ver vendas detalhadas ({len(df)} pedidos)", expanded=False):
-        st.markdown(tabela_html, unsafe_allow_html=True)
-        # CORREÇÕES MANUAIS dentro do mesmo expander
-        st.markdown("<br>", unsafe_allow_html=True)
-        with st.expander("✏️ Corrigir custo de vendas manualmente"):
-            vendas_opts = {f"{row['Venda']} — {row['SKU']} {pd.to_datetime(row['Data']).strftime('%d/%m %H:%M')} R${row['Receita Bruta']:.2f}": str(row['Venda'])
-                           for _, row in df[~df["Cancelada"]].iterrows()}
-            venda_sel    = st.selectbox("Selecione a venda", list(vendas_opts.keys()), key="corr_venda")
-            venda_id_sel = vendas_opts[venda_sel]
-            row_sel      = df[df["Venda"] == venda_id_sel].iloc[0]
-            custo_atual  = corr_map.get(venda_id_sel, {}).get("custo_unitario", row_sel["Custo Unitário"])
-            cc1, cc2 = st.columns(2)
-            with cc1:
-                novo_custo = st.number_input("Custo unitário correto (R$)", value=float(custo_atual), step=0.01, format="%.4f", key="corr_custo")
-            with cc2:
-                motivo = st.text_input("Motivo (opcional)", key="corr_motivo")
-            bc1, bc2 = st.columns(2)
-            with bc1:
-                if st.button("💾 Salvar correção", type="primary", use_container_width=True):
-                    save_correcao(str(user_id), venda_id_sel, novo_custo, motivo)
-                    st.success(f"Custo da venda {venda_id_sel} corrigido para R$ {novo_custo:.4f}")
-                    st.cache_data.clear()
-                    st.rerun()
-            with bc2:
-                if venda_id_sel in corr_map:
-                    if st.button("🗑️ Remover correção", use_container_width=True):
-                        delete_correcao(str(user_id), venda_id_sel)
-                        st.success("Correção removida.")
+        with st.expander(f"🧾 Ver vendas detalhadas ({len(df)} pedidos)", expanded=False):
+            st.caption("Filtre por SKU ou pelas demais colunas. Os filtros são combinados e aceitam parte do texto, sem diferenciar maiúsculas de minúsculas.")
+            nomes_filtros = ["SKU", "Data", "Transp.", "Qnt.", "Receita (=)",
+                             "Frete (-)", "Tarifa (-)", "Custo (-)", "Imposto (-)",
+                             "M. de Contrib. (=)", "N.º Venda"]
+            def limpar_filtros_vendas():
+                for indice in range(len(nomes_filtros)):
+                    st.session_state[f"vendas_detalhadas_filtro_{indice}"] = ""
+
+            st.button("Limpar filtros", key="limpar_filtros_vendas",
+                      on_click=limpar_filtros_vendas)
+            filtros_detalhados = []
+            for inicio in range(0, len(nomes_filtros), 4):
+                campos = st.columns(4)
+                for deslocamento, nome in enumerate(nomes_filtros[inicio:inicio + 4]):
+                    indice = inicio + deslocamento
+                    with campos[deslocamento]:
+                        filtros_detalhados.append(st.text_input(
+                            nome, key=f"vendas_detalhadas_filtro_{indice}",
+                            placeholder="Digite para filtrar"))
+
+            linhas_filtradas = []
+            for linha_detalhada in linhas_detalhadas:
+                celulas = re.findall(r"<td\b[^>]*>(.*?)</td>", linha_detalhada, flags=re.S)
+                textos = [unescape(re.sub(r"<[^>]+>", " ", celula)) for celula in celulas]
+                # Permite buscar o transporte também por palavras, além dos ícones.
+                if len(textos) > 2:
+                    textos[2] += {"🚚": " pago paid transporte envio",
+                                   "❌": " cancelado cancelled",
+                                   "⏳": " pendente aguardando"}.get(textos[2].strip(), "")
+                if len(textos) == len(filtros_detalhados) and all(
+                    " ".join(filtro.split()).casefold() in " ".join(texto.split()).casefold()
+                    for filtro, texto in zip(filtros_detalhados, textos)
+                ):
+                    linhas_filtradas.append(linha_detalhada)
+            st.caption(f"Exibindo {len(linhas_filtradas)} de {len(df)} pedidos")
+            if linhas_filtradas:
+                tabela_filtrada = tabela_html.replace(
+                    "<tbody></tbody>", "<tbody>" + "".join(linhas_filtradas) + "</tbody>")
+                st.markdown(tabela_filtrada, unsafe_allow_html=True)
+            else:
+                st.info("Nenhuma venda encontrada com os filtros informados.")
+            # CORREÇÕES MANUAIS dentro do mesmo expander
+            st.markdown("<br>", unsafe_allow_html=True)
+            with st.expander("✏️ Corrigir custo de vendas manualmente"):
+                vendas_opts = {f"{row['Venda']} — {row['SKU']} {pd.to_datetime(row['Data']).strftime('%d/%m %H:%M')} R${row['Receita Bruta']:.2f}": str(row['Venda'])
+                               for _, row in df[~df["Cancelada"]].iterrows()}
+                venda_sel    = st.selectbox("Selecione a venda", list(vendas_opts.keys()), key="corr_venda")
+                venda_id_sel = vendas_opts[venda_sel]
+                row_sel      = df[df["Venda"] == venda_id_sel].iloc[0]
+                custo_atual  = corr_map.get(venda_id_sel, {}).get("custo_unitario", row_sel["Custo Unitário"])
+                cc1, cc2 = st.columns(2)
+                with cc1:
+                    novo_custo = st.number_input("Custo unitário correto (R$)", value=float(custo_atual), step=0.01, format="%.4f", key="corr_custo")
+                with cc2:
+                    motivo = st.text_input("Motivo (opcional)", key="corr_motivo")
+                bc1, bc2 = st.columns(2)
+                with bc1:
+                    if st.button("💾 Salvar correção", type="primary", use_container_width=True):
+                        save_correcao(str(user_id), venda_id_sel, novo_custo, motivo)
+                        st.success(f"Custo da venda {venda_id_sel} corrigido para R$ {novo_custo:.4f}")
                         st.cache_data.clear()
                         st.rerun()
+                with bc2:
+                    if venda_id_sel in corr_map:
+                        if st.button("🗑️ Remover correção", use_container_width=True):
+                            delete_correcao(str(user_id), venda_id_sel)
+                            st.success("Correção removida.")
+                            st.cache_data.clear()
+                            st.rerun()
 
-    st.markdown('</div>', unsafe_allow_html=True)
+        st.markdown('</div>', unsafe_allow_html=True)
 
 
-    # ═══════════════════════════════════════════════════════════════
-    # PAINEL DE SAÚDE DA CONTA
-    # ═══════════════════════════════════════════════════════════════
-    st.markdown("### 🏥 Saúde da Conta")
-    if _sensor_erro:
-        st.warning(f"⚠️ {_sensor_erro}")
+        # ═══════════════════════════════════════════════════════════════
+        # PAINEL DE SAÚDE DA CONTA
+        # ═══════════════════════════════════════════════════════════════
+        st.markdown("### 🏥 Saúde da Conta")
+        if _sensor_erro:
+            st.warning(f"⚠️ {_sensor_erro}")
 
-    if _diag is not None:
-        _mk, _snap, _mud, _info = _diag
-        _exp = _mk.get("seller_experience")
+        if _diag is not None:
+            _mk, _snap, _mud, _info = _diag
+            _exp = _mk.get("seller_experience")
 
-        # Alerta do Programa Decola: enquanto NEWBIE, exposição é protegida.
-        if str(_exp).upper() == "NEWBIE":
-            st.info("🛡️ **Programa Decola ativo.** Enquanto sua experiência for NEWBIE, seus anúncios "
-                    "não perdem exposição por notas baixas. O momento crítico é quando você **sair do NEWBIE** — "
-                    "aí as notas de experiência passam a valer exposição de verdade. Vigie essa mudança.")
+            # Alerta do Programa Decola: enquanto NEWBIE, exposição é protegida.
+            if str(_exp).upper() == "NEWBIE":
+                st.info("🛡️ **Programa Decola ativo.** Enquanto sua experiência for NEWBIE, seus anúncios "
+                        "não perdem exposição por notas baixas. O momento crítico é quando você **sair do NEWBIE** — "
+                        "aí as notas de experiência passam a valer exposição de verdade. Vigie essa mudança.")
 
-        # ── Linha 1: velocímetros de estágio (régua ordinal real) ──
-        col1, col2, col3 = st.columns(3)
-        with col1:
-            st.markdown(_svg_estagios("Experiência da conta",
-                        ["Newbie", "Intermediate", "Advanced"], _exp,
-                        mudou=("seller_experience" in _mud)), unsafe_allow_html=True)
-        with col2:
-            _cor = (_mk.get("level_id") or "").replace("_", " ").title() or "—"
-            st.markdown(_svg_estagios("Reputação (cor)",
-                        ["1 Red", "2 Orange", "3 Yellow", "4 L.Green", "5 Green"],
-                        _mapa_cor(_mk.get("level_id")), mudou=False), unsafe_allow_html=True)
-        with col3:
-            st.markdown(_svg_estagios("MercadoLíder",
-                        ["—", "Silver", "Gold", "Platinum"],
-                        (_mk.get("power_seller_status") or "—").title(), mudou=False),
-                        unsafe_allow_html=True)
+            # ── Linha 1: velocímetros de estágio (régua ordinal real) ──
+            col1, col2, col3 = st.columns(3)
+            with col1:
+                st.markdown(_svg_estagios("Experiência da conta",
+                            ["Newbie", "Intermediate", "Advanced"], _exp,
+                            mudou=("seller_experience" in _mud)), unsafe_allow_html=True)
+            with col2:
+                _cor = (_mk.get("level_id") or "").replace("_", " ").title() or "—"
+                st.markdown(_svg_estagios("Reputação (cor)",
+                            ["1 Red", "2 Orange", "3 Yellow", "4 L.Green", "5 Green"],
+                            _mapa_cor(_mk.get("level_id")), mudou=False), unsafe_allow_html=True)
+            with col3:
+                st.markdown(_svg_estagios("MercadoLíder",
+                            ["—", "Silver", "Gold", "Platinum"],
+                            (_mk.get("power_seller_status") or "—").title(), mudou=False),
+                            unsafe_allow_html=True)
 
-        # ── Linha 2: métricas com zona de perigo (o fôlego que você tem) ──
-        st.markdown("<div style='height:8px'></div>", unsafe_allow_html=True)
-        st.caption("Métricas de qualidade — ponteiro na zona verde = saudável. "
-                   "⚠️ Tetos são configuráveis (confirme os limites oficiais no seu Seller Central).")
-        m1, m2, m3 = st.columns(3)
-        # tetos conservadores (fração). Ajustáveis quando confirmar os oficiais.
-        with m1:
-            st.markdown(_svg_gauge_meta("Reclamações", _mk.get("claims_rate"), 0.02, 0.07),
-                        unsafe_allow_html=True)
-        with m2:
-            st.markdown(_svg_gauge_meta("Atraso no envio", _mk.get("delayed_rate"), 0.15, 0.25),
-                        unsafe_allow_html=True)
-        with m3:
-            st.markdown(_svg_gauge_meta("Cancelamentos", _mk.get("cancel_rate"), 0.01, 0.03),
-                        unsafe_allow_html=True)
+            # ── Linha 2: métricas com zona de perigo (o fôlego que você tem) ──
+            st.markdown("<div style='height:8px'></div>", unsafe_allow_html=True)
+            st.caption("Métricas de qualidade — ponteiro na zona verde = saudável. "
+                       "⚠️ Tetos são configuráveis (confirme os limites oficiais no seu Seller Central).")
+            m1, m2, m3 = st.columns(3)
+            # tetos conservadores (fração). Ajustáveis quando confirmar os oficiais.
+            with m1:
+                st.markdown(_svg_gauge_meta("Reclamações", _mk.get("claims_rate"), 0.02, 0.07),
+                            unsafe_allow_html=True)
+            with m2:
+                st.markdown(_svg_gauge_meta("Atraso no envio", _mk.get("delayed_rate"), 0.15, 0.25),
+                            unsafe_allow_html=True)
+            with m3:
+                st.markdown(_svg_gauge_meta("Cancelamentos", _mk.get("cancel_rate"), 0.01, 0.03),
+                            unsafe_allow_html=True)
 
-        # ── Linha 3: cartões informativos (sem régua honesta) ──
-        st.markdown("<div style='height:8px'></div>", unsafe_allow_html=True)
-        i1, i2, i3, i4 = st.columns(4)
-        i1.metric("Crédito (rank)", (_mk.get("credit_rank") or "—").title())
-        i2.metric("Faixa de crédito", _mk.get("credit_level_id") or "—")
-        i3.metric("Transações", f"{_mk.get('transactions_total') or 0:,}".replace(",", "."))
-        _neg = ((_info.get("seller_reputation", {}) or {}).get("transactions", {}) or {}).get("ratings", {}) or {}
-        i4.metric("Avaliações negativas", _neg.get("negative", "—"))
+            # ── Linha 3: cartões informativos (sem régua honesta) ──
+            st.markdown("<div style='height:8px'></div>", unsafe_allow_html=True)
+            i1, i2, i3, i4 = st.columns(4)
+            i1.metric("Crédito (rank)", (_mk.get("credit_rank") or "—").title())
+            i2.metric("Faixa de crédito", _mk.get("credit_level_id") or "—")
+            i3.metric("Transações", f"{_mk.get('transactions_total') or 0:,}".replace(",", "."))
+            _neg = ((_info.get("seller_reputation", {}) or {}).get("transactions", {}) or {}).get("ratings", {}) or {}
+            i4.metric("Avaliações negativas", _neg.get("negative", "—"))
 
-        # ── Mudanças detectadas (histórico) ──
-        if _mud:
-            _linhas = " · ".join(f"{k}: {v['de']}→{v['para']} ({v['quando']})" for k, v in _mud.items())
-            st.success(f"📈 Mudanças desde o último registro: {_linhas}")
-        elif _hist_erro:
-            st.caption("ℹ️ Detecção de mudança inativa — crie a tabela `sensores_conta` no Supabase para ligar o histórico.")
+            # ── Mudanças detectadas (histórico) ──
+            if _mud:
+                _linhas = " · ".join(f"{k}: {v['de']}→{v['para']} ({v['quando']})" for k, v in _mud.items())
+                st.success(f"📈 Mudanças desde o último registro: {_linhas}")
+            elif _hist_erro:
+                st.caption("ℹ️ Detecção de mudança inativa — crie a tabela `sensores_conta` no Supabase para ligar o histórico.")
 
-    # ── Saúde dos anúncios ATIVOS (validado: só ativos importam) ──
-    _saude = get_saude_anuncios(str(user_id), token) if token else {}
-    if _saude and not _saude.get("erro"):
-        _ua = _saude.get("unhealthy_ativos"); _wa = _saude.get("warning_ativos")
-        st.markdown("<div style='height:6px'></div>", unsafe_allow_html=True)
-        s1, s2 = st.columns(2)
-        _cor_u = "#DC2626" if (_ua or 0) > 0 else "#16A34A"
-        s1.markdown(f"""<div style="background:#fff;border:1px solid #EEE;border-radius:14px;padding:12px 16px;">
+        # ── Saúde dos anúncios ATIVOS (validado: só ativos importam) ──
+        _saude = get_saude_anuncios(str(user_id), token) if token else {}
+        if _saude and not _saude.get("erro"):
+            _ua = _saude.get("unhealthy_ativos"); _wa = _saude.get("warning_ativos")
+            st.markdown("<div style='height:6px'></div>", unsafe_allow_html=True)
+            s1, s2 = st.columns(2)
+            _cor_u = "#DC2626" if (_ua or 0) > 0 else "#16A34A"
+            s1.markdown(f"""<div style="background:#fff;border:1px solid #EEE;border-radius:14px;padding:12px 16px;">
 <div style="font-size:11px;font-weight:800;color:#6B7280;">🔴 Anúncios ATIVOS perdendo exposição</div>
 <div style="font-size:26px;font-weight:900;color:{_cor_u};">{_ua if _ua is not None else '—'}</div></div>""",
-                    unsafe_allow_html=True)
-        s2.markdown(f"""<div style="background:#fff;border:1px solid #EEE;border-radius:14px;padding:12px 16px;">
+                        unsafe_allow_html=True)
+            s2.markdown(f"""<div style="background:#fff;border:1px solid #EEE;border-radius:14px;padding:12px 16px;">
 <div style="font-size:11px;font-weight:800;color:#6B7280;">⚠️ Anúncios ATIVOS em risco</div>
 <div style="font-size:26px;font-weight:900;color:#D97706;">{_wa if _wa is not None else '—'}</div></div>""",
-                    unsafe_allow_html=True)
-        if _saude.get("ids_unhealthy_ativos"):
-            st.caption("Perdendo exposição (revise no Seller Central → Experiência de compra): "
-                       + ", ".join(_saude["ids_unhealthy_ativos"][:10]))
+                        unsafe_allow_html=True)
+            if _saude.get("ids_unhealthy_ativos"):
+                st.caption("Perdendo exposição (revise no Seller Central → Experiência de compra): "
+                           + ", ".join(_saude["ids_unhealthy_ativos"][:10]))
 
-    # ── Experiência de compra por anúncio: reclamações a cada X vendas ──
-    st.markdown("<div style='height:14px'></div>", unsafe_allow_html=True)
-    st.markdown("#### 🎯 Experiência de Compra por Anúncio (últimos 60 dias)")
-    st.caption("Reclamações abertas no período cruzadas com os pedidos de cada anúncio — mesma janela de "
-               "60 dias que o próprio Mercado Livre usa pro claims_rate da conta. Anúncios com menos de "
-               "15 vendas no período mostram só a contagem bruta: amostra pequena demais pra virar %.")
+        # ── Experiência de compra por anúncio: reclamações a cada X vendas ──
+        st.markdown("<div style='height:14px'></div>", unsafe_allow_html=True)
+        st.markdown("#### 🎯 Experiência de Compra por Anúncio (últimos 60 dias)")
+        st.caption("Reclamações abertas no período cruzadas com os pedidos de cada anúncio — mesma janela de "
+                   "60 dias que o próprio Mercado Livre usa pro claims_rate da conta. Anúncios com menos de "
+                   "15 vendas no período mostram só a contagem bruta: amostra pequena demais pra virar %.")
 
-    _d60_from = (agora_br - timedelta(days=60)).strftime("%Y-%m-%dT00:00:00.000-03:00")
-    _d60_to   = agora_br.strftime("%Y-%m-%dT%H:%M:%S.000-03:00")
+        _d60_from = (agora_br - timedelta(days=60)).strftime("%Y-%m-%dT00:00:00.000-03:00")
+        _d60_to   = agora_br.strftime("%Y-%m-%dT%H:%M:%S.000-03:00")
 
-    with st.spinner("Calculando experiência de compra por anúncio..."):
-        _orders_60 = get_orders(str(user_id), token, _d60_from, _d60_to)
-        # Só consulta reclamação de pedidos aprovados — cancelado não entra no
-        # denominador de vendas mesmo, então nem vale gastar chamada com ele.
-        _order_ids_60 = tuple(sorted({str(o.get("id")) for o in _orders_60
-                                       if o.get("id") and o.get("status") != "cancelled"}))
-        _token_hash_claims = token[-8:] if token else ""
-        _claims_por_pedido, _erro_claims, _n_falhas_claims = get_claims_por_pedidos(_order_ids_60, _token_hash_claims, token)
+        with st.spinner("Calculando experiência de compra por anúncio..."):
+            _orders_60 = get_orders(str(user_id), token, _d60_from, _d60_to)
+            # Só consulta reclamação de pedidos aprovados — cancelado não entra no
+            # denominador de vendas mesmo, então nem vale gastar chamada com ele.
+            _order_ids_60 = tuple(sorted({str(o.get("id")) for o in _orders_60
+                                           if o.get("id") and o.get("status") != "cancelled"}))
+            _token_hash_claims = token[-8:] if token else ""
+            _claims_por_pedido, _erro_claims, _n_falhas_claims = get_claims_por_pedidos(_order_ids_60, _token_hash_claims, token)
 
-    if not _orders_60:
-        st.info("Sem vendas nos últimos 60 dias pra calcular a experiência de compra por anúncio.")
-    elif _n_falhas_claims and not _claims_por_pedido:
-        st.warning(f"⚠️ Não consegui buscar as reclamações (claims) agora — {_n_falhas_claims} de "
-                   f"{len(_order_ids_60)} pedido(s) falharam mesmo após 3 tentativas.")
-        with st.expander("Ver erro técnico (pra ajustarmos juntos)"):
-            st.code(_erro_claims)
-    else:
-        _df_reclamacoes = montar_ranking_reclamacoes(_orders_60, _claims_por_pedido, min_vendas=15)
-        if _n_falhas_claims:
-            st.caption(f"⚠️ {_n_falhas_claims} de {len(_order_ids_60)} pedido(s) não puderam ser verificados "
-                       f"(rate limit, mesmo após 3 tentativas) — os números abaixo podem estar levemente "
-                       f"subestimados. Recarregue em alguns minutos pra tentar de novo com esses pedidos.")
-        if _df_reclamacoes.empty:
-            st.info("Nenhuma venda encontrada nos últimos 60 dias pra montar o ranking por anúncio.")
+        if not _orders_60:
+            st.info("Sem vendas nos últimos 60 dias pra calcular a experiência de compra por anúncio.")
+        elif _n_falhas_claims and not _claims_por_pedido:
+            st.warning(f"⚠️ Não consegui buscar as reclamações (claims) agora — {_n_falhas_claims} de "
+                       f"{len(_order_ids_60)} pedido(s) falharam mesmo após 3 tentativas.")
+            with st.expander("Ver erro técnico (pra ajustarmos juntos)"):
+                st.code(_erro_claims)
         else:
-            def _badge_taxa(row):
-                if row["Amostra suficiente"] and row["Taxa (%)"] is not None:
-                    taxa = row["Taxa (%)"]
-                    bg, txt = ("#DCFCE7", "#15803D") if taxa <= 2 else ("#FEF9C3", "#854D0E") if taxa <= 7 else ("#FEE2E2", "#DC2626")
-                    taxa_html = (f'<span style="background:{bg};color:{txt};border-radius:999px;'
-                                 f'padding:2px 9px;font-size:12px;font-weight:800;">{taxa:.1f}%</span>')
-                    vpr = row["Vendas por reclamação"]
-                    vpr_html = f"1 a cada {vpr:.0f}" if vpr else "—"
-                else:
-                    taxa_html = ('<span style="background:#F1F5F9;color:#64748B;border-radius:999px;'
-                                 'padding:2px 9px;font-size:11px;font-weight:800;">amostra pequena</span>')
-                    vpr_html = "—"
-                return taxa_html, vpr_html
+            _df_reclamacoes = montar_ranking_reclamacoes(_orders_60, _claims_por_pedido, min_vendas=15)
+            if _n_falhas_claims:
+                st.caption(f"⚠️ {_n_falhas_claims} de {len(_order_ids_60)} pedido(s) não puderam ser verificados "
+                           f"(rate limit, mesmo após 3 tentativas) — os números abaixo podem estar levemente "
+                           f"subestimados. Recarregue em alguns minutos pra tentar de novo com esses pedidos.")
+            if _df_reclamacoes.empty:
+                st.info("Nenhuma venda encontrada nos últimos 60 dias pra montar o ranking por anúncio.")
+            else:
+                def _badge_taxa(row):
+                    if row["Amostra suficiente"] and row["Taxa (%)"] is not None:
+                        taxa = row["Taxa (%)"]
+                        bg, txt = ("#DCFCE7", "#15803D") if taxa <= 2 else ("#FEF9C3", "#854D0E") if taxa <= 7 else ("#FEE2E2", "#DC2626")
+                        taxa_html = (f'<span style="background:{bg};color:{txt};border-radius:999px;'
+                                     f'padding:2px 9px;font-size:12px;font-weight:800;">{taxa:.1f}%</span>')
+                        vpr = row["Vendas por reclamação"]
+                        vpr_html = f"1 a cada {vpr:.0f}" if vpr else "—"
+                    else:
+                        taxa_html = ('<span style="background:#F1F5F9;color:#64748B;border-radius:999px;'
+                                     'padding:2px 9px;font-size:11px;font-weight:800;">amostra pequena</span>')
+                        vpr_html = "—"
+                    return taxa_html, vpr_html
 
-            _linhas_html = ""
-            for _, _row in _df_reclamacoes.iterrows():
-                _taxa_html, _vpr_html = _badge_taxa(_row)
-                _linhas_html += f"""<tr style="border-bottom:1px solid #F1F5F9;">
+                _linhas_html = ""
+                for _, _row in _df_reclamacoes.iterrows():
+                    _taxa_html, _vpr_html = _badge_taxa(_row)
+                    _linhas_html += f"""<tr style="border-bottom:1px solid #F1F5F9;">
                     <td style="padding:10px 8px;font-weight:700;">{_row['Anúncio']}</td>
                     <td style="padding:10px 8px;color:#94A3B8;font-size:12px;white-space:nowrap;">{_row['SKU']}</td>
                     <td style="padding:10px 8px;text-align:center;">{_row['Vendas (pedidos)']}</td>
@@ -4316,7 +4652,7 @@ if st.session_state["aba_ativa"] == "financeiro":
                     <td style="padding:10px 8px;color:#64748B;font-size:12px;">{_row['Motivo predominante']}</td>
                 </tr>"""
 
-            _tabela_reclamacoes_html = f"""<div style="overflow-x:auto;">
+                _tabela_reclamacoes_html = f"""<div style="overflow-x:auto;">
             <table style="width:100%;border-collapse:collapse;font-family:'Inter',sans-serif;font-size:13px;">
                 <thead><tr style="background:#F8FAFC;border-bottom:2px solid #E2E8F0;">
                     <th style="padding:10px 8px;text-align:left;color:#64748B;font-size:11px;font-weight:800;text-transform:uppercase;">Anúncio</th>
@@ -4329,71 +4665,71 @@ if st.session_state["aba_ativa"] == "financeiro":
                 </tr></thead>
                 <tbody>{_linhas_html}</tbody>
             </table></div>"""
-            st.markdown(_tabela_reclamacoes_html, unsafe_allow_html=True)
+                st.markdown(_tabela_reclamacoes_html, unsafe_allow_html=True)
 
-    st.markdown("---")
-    # ═══════════════════════════════════════════════════════════════
-    # FIM DO PAINEL DE SAÚDE DA CONTA
-    # ═══════════════════════════════════════════════════════════════
+        st.markdown("---")
+        # ═══════════════════════════════════════════════════════════════
+        # FIM DO PAINEL DE SAÚDE DA CONTA
+        # ═══════════════════════════════════════════════════════════════
 
-# ══════════════════════════════════════════
-# ABA: CADASTRO DE CUSTOS
-# ══════════════════════════════════════════
-elif st.session_state["aba_ativa"] == "custos":
-    st.markdown("""<div class="hero">
+    # ══════════════════════════════════════════
+    # ABA: CADASTRO DE CUSTOS
+    # ══════════════════════════════════════════
+    elif st.session_state["aba_ativa"] == "custos":
+        st.markdown("""<div class="hero">
         <h1 class="hero-title">Cadastro de Custos</h1>
         <div style="opacity:.85;font-size:15px;margin-top:8px;">Custos por SKU e vigência — FIFO ativo a partir de 20/05/2026</div>
     </div>""", unsafe_allow_html=True)
 
-    custos_df = load_custos(str(user_id))
+        custos_df = load_custos(str(user_id))
 
-    st.markdown('<div class="card">', unsafe_allow_html=True)
-    st.markdown("**➕ Novo lote / vigência**")
-    with st.form("form_custo", clear_on_submit=True):
-        fc1, fc2, fc3 = st.columns(3)
-        with fc1:
-            sku_novo     = st.text_input("SKU", placeholder="ex: S_001")
-            produto_novo = st.text_input("Produto", placeholder="ex: Seladora Térmica")
-        with fc2:
-            vigencia_nova = st.date_input("Vigência (início)", value=None)
-            custo_produto = st.number_input("Custo unitário (R$)", min_value=0.0, step=0.01, format="%.4f")
-        with fc3:
-            qtd_comprada = st.number_input("Qtd comprada", min_value=0, step=1)
-            frete_forn   = st.number_input("Frete fornecedor (R$)", min_value=0.0, step=0.01, format="%.2f")
-        fc4, fc5, fc6 = st.columns(3)
-        with fc4:
-            embalagem   = st.number_input("Embalagem (R$)", min_value=0.0, step=0.01, format="%.2f")
-        with fc5:
-            outros      = st.number_input("Outros custos (R$)", min_value=0.0, step=0.01, format="%.2f")
-        with fc6:
-            margem_alvo = st.number_input("Margem alvo (%)", min_value=0.0, step=0.1, format="%.1f")
-        obs = st.text_input("Observação", placeholder="opcional")
-        if st.form_submit_button("💾 Salvar lote", type="primary", use_container_width=True):
-            if not sku_novo:
-                st.error("SKU é obrigatório.")
-            else:
-                qtd = int(qtd_comprada) if qtd_comprada > 0 else 1
-                save_custo(str(user_id), {
-                    "sku": sku_novo.strip().upper(), "produto": produto_novo,
-                    "vigencia": vigencia_nova.strftime("%Y-%m-%d") if vigencia_nova else None,
-                    "qtd_comprada": int(qtd_comprada), "qtd_disponivel": int(qtd_comprada),
-                    "custo_produto": round(custo_produto, 4),
-                    "frete_fornecedor": round(frete_forn, 4),
-                    "embalagem": round(embalagem, 4),
-                    "outros_custos": round(outros, 4),
-                    "margem_alvo": round(margem_alvo, 2),
-                    "observacao": obs,
-                })
-                st.success(f"Lote {sku_novo} salvo!")
-                st.rerun()
-    st.markdown('</div>', unsafe_allow_html=True)
+        st.markdown('<div class="card">', unsafe_allow_html=True)
+        st.markdown("**➕ Novo lote / vigência**")
+        with st.form("form_custo", clear_on_submit=True):
+            fc1, fc2, fc3 = st.columns(3)
+            with fc1:
+                sku_novo     = st.text_input("SKU", placeholder="ex: S_001")
+                produto_novo = st.text_input("Produto", placeholder="ex: Seladora Térmica")
+            with fc2:
+                vigencia_nova = st.date_input("Vigência (início)", value=None)
+                custo_produto = st.number_input("Custo unitário (R$)", min_value=0.0, step=0.01, format="%.4f")
+            with fc3:
+                qtd_comprada = st.number_input("Qtd comprada", min_value=0, step=1)
+                frete_forn   = st.number_input("Frete fornecedor (R$)", min_value=0.0, step=0.01, format="%.2f")
+            fc4, fc5, fc6 = st.columns(3)
+            with fc4:
+                embalagem   = st.number_input("Embalagem (R$)", min_value=0.0, step=0.01, format="%.2f")
+            with fc5:
+                outros      = st.number_input("Outros custos (R$)", min_value=0.0, step=0.01, format="%.2f")
+            with fc6:
+                margem_alvo = st.number_input("Margem alvo (%)", min_value=0.0, step=0.1, format="%.1f")
+            obs = st.text_input("Observação", placeholder="opcional")
+            if st.form_submit_button("💾 Salvar lote", type="primary", use_container_width=True):
+                if not sku_novo:
+                    st.error("SKU é obrigatório.")
+                else:
+                    qtd = int(qtd_comprada) if qtd_comprada > 0 else 1
+                    save_custo(str(user_id), {
+                        "sku": sku_novo.strip().upper(), "produto": produto_novo,
+                        "vigencia": vigencia_nova.strftime("%Y-%m-%d") if vigencia_nova else None,
+                        "qtd_comprada": int(qtd_comprada), "qtd_disponivel": int(qtd_comprada),
+                        "custo_produto": round(custo_produto, 4),
+                        "frete_fornecedor": round(frete_forn, 4),
+                        "embalagem": round(embalagem, 4),
+                        "outros_custos": round(outros, 4),
+                        "margem_alvo": round(margem_alvo, 2),
+                        "observacao": obs,
+                    })
+                    st.success(f"Lote {sku_novo} salvo!")
+                    st.rerun()
+        st.markdown('</div>', unsafe_allow_html=True)
 
-    if not custos_df.empty:
-        if "editing_lote" not in st.session_state:
-            st.session_state["editing_lote"] = None
+        if not custos_df.empty:
+            if "editing_lote" not in st.session_state:
+                st.session_state["editing_lote"] = None
 
-        # CSS da tabela de lotes
-        st.markdown("""
+            # CSS da tabela de lotes
+            st.markdown("""
         <style>
         .lote-id {
             font-size: 11px; font-weight: 700; color: #94A3B8;
@@ -4440,8 +4776,8 @@ elif st.session_state["aba_ativa"] == "custos":
         </style>
         """, unsafe_allow_html=True)
 
-        st.markdown('<div class="card">', unsafe_allow_html=True)
-        st.markdown("""
+            st.markdown('<div class="card">', unsafe_allow_html=True)
+            st.markdown("""
         <div style='display:flex;align-items:center;gap:10px;margin-bottom:16px;'>
           <span style='font-size:18px;'>📋</span>
           <span style='font-size:15px;font-weight:800;color:#0F172A;'>Lotes cadastrados</span>
@@ -4449,776 +4785,889 @@ elif st.session_state["aba_ativa"] == "custos":
         </div>
         """, unsafe_allow_html=True)
 
-        COLS = [0.45, 0.7, 1.1, 0.75, 0.6, 0.85, 0.85, 0.85, 0.7, 0.65, 0.65, 1.0, 0.35]
-        HDRS = ["ID","SKU","Produto","Vigência","Qtd Comp.","Qtd Disp.","Custo Unit.","Frete Forn.","Embalagem","Outros","Margem","Obs.",""]
+            COLS = [0.45, 0.7, 1.1, 0.75, 0.6, 0.85, 0.85, 0.85, 0.7, 0.65, 0.65, 1.0, 0.35]
+            HDRS = ["ID","SKU","Produto","Vigência","Qtd Comp.","Qtd Disp.","Custo Unit.","Frete Forn.","Embalagem","Outros","Margem","Obs.",""]
 
-        # Cabeçalho estilizado
-        hrow = st.columns(COLS)
-        for col, lbl in zip(hrow, HDRS):
-            col.markdown(f"<div class='lote-header-cell'>{lbl}</div>", unsafe_allow_html=True)
-        st.markdown("<div style='height:2px;background:linear-gradient(90deg,#7C3AED22,#E2E8F0,transparent);margin:0 0 4px 0;'></div>", unsafe_allow_html=True)
+            # Cabeçalho estilizado
+            hrow = st.columns(COLS)
+            for col, lbl in zip(hrow, HDRS):
+                col.markdown(f"<div class='lote-header-cell'>{lbl}</div>", unsafe_allow_html=True)
+            st.markdown("<div style='height:2px;background:linear-gradient(90deg,#7C3AED22,#E2E8F0,transparent);margin:0 0 4px 0;'></div>", unsafe_allow_html=True)
 
-        for i, (_, lote) in enumerate(custos_df.iterrows()):
-            lote_id  = int(lote["id"])
-            is_edit  = st.session_state["editing_lote"] == lote_id
-            vig_str  = lote["vigencia"].strftime("%d/%m/%Y") if pd.notna(lote["vigencia"]) else "–"
-            qtd_d    = float(lote["qtd_disponivel"] or 0)
-            esgotado = qtd_d < 0
-            bg       = "#FFF7ED" if is_edit else ("#F8FAFC" if i % 2 == 0 else "#FFFFFF")
-            border   = "border-left:3px solid #F59E0B;" if is_edit else "border-left:3px solid transparent;"
+            for i, (_, lote) in enumerate(custos_df.iterrows()):
+                lote_id  = int(lote["id"])
+                is_edit  = st.session_state["editing_lote"] == lote_id
+                vig_str  = lote["vigencia"].strftime("%d/%m/%Y") if pd.notna(lote["vigencia"]) else "–"
+                qtd_d    = float(lote["qtd_disponivel"] or 0)
+                esgotado = qtd_d < 0
+                bg       = "#FFF7ED" if is_edit else ("#F8FAFC" if i % 2 == 0 else "#FFFFFF")
+                border   = "border-left:3px solid #F59E0B;" if is_edit else "border-left:3px solid transparent;"
 
-            row = st.columns(COLS)
+                row = st.columns(COLS)
 
-            if not is_edit:
-                qtd_disp_html = f"<span class='lote-esgotado'>ESGOTADO</span>" if esgotado else f"<span class='lote-qtd'>{int(qtd_d)}</span>"
-                for col, html in zip(row, [
-                    f"<div style='background:{bg};padding:8px 4px;{border}'><span class='lote-id'>#{lote_id}</span></div>",
-                    f"<div style='background:{bg};padding:8px 4px;'><span class='lote-sku'>{lote['sku']}</span></div>",
-                    f"<div style='background:{bg};padding:8px 4px;'><span class='lote-produto'>{lote['produto']}</span></div>",
-                    f"<div style='background:{bg};padding:8px 4px;'><span class='lote-vig'>📅 {vig_str}</span></div>",
-                    f"<div style='background:{bg};padding:8px 4px;'><span class='lote-qtd'>{int(lote['qtd_comprada'] or 0)}</span></div>",
-                    f"<div style='background:{bg};padding:8px 4px;'>{qtd_disp_html}</div>",
-                    f"<div style='background:{bg};padding:8px 4px;'><span class='lote-valor'>R$ {float(lote['custo_produto']):.4f}</span></div>",
-                    f"<div style='background:{bg};padding:8px 4px;'><span class='lote-valor'>R$ {float(lote['frete_fornecedor']):.4f}</span></div>",
-                    f"<div style='background:{bg};padding:8px 4px;'><span class='lote-valor'>R$ {float(lote['embalagem']):.2f}</span></div>",
-                    f"<div style='background:{bg};padding:8px 4px;'><span class='lote-valor'>R$ {float(lote['outros_custos']):.2f}</span></div>",
-                    f"<div style='background:{bg};padding:8px 4px;'><span class='{"lote-margem" if float(lote['margem_alvo'])>0 else "lote-margem-zero"}'>{float(lote['margem_alvo']):.1f}%</span></div>",
-                    f"<div style='background:{bg};padding:8px 4px;'><span class='lote-obs'>{str(lote['observacao'] or '')}</span></div>",
-                ]):
-                    col.markdown(html, unsafe_allow_html=True)
-                if row[-1].button("✏️", key=f"edit_btn_{lote_id}", help="Editar linha"):
-                    st.session_state["editing_lote"] = lote_id
-                    st.rerun()
-            else:
-                row[0].markdown(f"<div style='padding:8px 4px;{border}'><span class='lote-id'>#{lote_id}</span></div>", unsafe_allow_html=True)
-                e_sku    = row[1].text_input("",  value=str(lote["sku"]),     key=f"e_sku_{lote_id}",    label_visibility="collapsed")
-                e_prod   = row[2].text_input("",  value=str(lote["produto"]), key=f"e_prod_{lote_id}",   label_visibility="collapsed")
-                e_vig    = row[3].text_input("",  value=vig_str,              key=f"e_vig_{lote_id}",    label_visibility="collapsed", help="DD/MM/AAAA")
-                e_qtdc   = row[4].number_input("", value=int(lote["qtd_comprada"] or 0), min_value=0, step=1, key=f"e_qtdc_{lote_id}", label_visibility="collapsed")
-                e_qtdd   = row[5].number_input("", value=qtd_d, step=1.0, key=f"e_qtdd_{lote_id}", label_visibility="collapsed")
-                e_custo  = row[6].number_input("", value=float(lote["custo_produto"] or 0), min_value=0.0, step=0.01, format="%.4f", key=f"e_custo_{lote_id}", label_visibility="collapsed")
-                e_frete  = row[7].number_input("", value=float(lote["frete_fornecedor"] or 0), min_value=0.0, step=0.01, format="%.4f", key=f"e_frete_{lote_id}", label_visibility="collapsed")
-                e_embal  = row[8].number_input("", value=float(lote["embalagem"] or 0), min_value=0.0, step=0.01, format="%.2f", key=f"e_embal_{lote_id}", label_visibility="collapsed")
-                e_outros = row[9].number_input("", value=float(lote["outros_custos"] or 0), min_value=0.0, step=0.01, format="%.2f", key=f"e_outros_{lote_id}", label_visibility="collapsed")
-                e_margem = row[10].number_input("", value=float(lote["margem_alvo"] or 0), min_value=0.0, step=0.1, format="%.1f", key=f"e_margem_{lote_id}", label_visibility="collapsed")
-                e_obs    = row[11].text_input("", value=str(lote["observacao"] or ""), key=f"e_obs_{lote_id}", label_visibility="collapsed")
+                if not is_edit:
+                    qtd_disp_html = f"<span class='lote-esgotado'>ESGOTADO</span>" if esgotado else f"<span class='lote-qtd'>{int(qtd_d)}</span>"
+                    for col, html in zip(row, [
+                        f"<div style='background:{bg};padding:8px 4px;{border}'><span class='lote-id'>#{lote_id}</span></div>",
+                        f"<div style='background:{bg};padding:8px 4px;'><span class='lote-sku'>{lote['sku']}</span></div>",
+                        f"<div style='background:{bg};padding:8px 4px;'><span class='lote-produto'>{lote['produto']}</span></div>",
+                        f"<div style='background:{bg};padding:8px 4px;'><span class='lote-vig'>📅 {vig_str}</span></div>",
+                        f"<div style='background:{bg};padding:8px 4px;'><span class='lote-qtd'>{int(lote['qtd_comprada'] or 0)}</span></div>",
+                        f"<div style='background:{bg};padding:8px 4px;'>{qtd_disp_html}</div>",
+                        f"<div style='background:{bg};padding:8px 4px;'><span class='lote-valor'>R$ {float(lote['custo_produto']):.4f}</span></div>",
+                        f"<div style='background:{bg};padding:8px 4px;'><span class='lote-valor'>R$ {float(lote['frete_fornecedor']):.4f}</span></div>",
+                        f"<div style='background:{bg};padding:8px 4px;'><span class='lote-valor'>R$ {float(lote['embalagem']):.2f}</span></div>",
+                        f"<div style='background:{bg};padding:8px 4px;'><span class='lote-valor'>R$ {float(lote['outros_custos']):.2f}</span></div>",
+                        f"<div style='background:{bg};padding:8px 4px;'><span class='{"lote-margem" if float(lote['margem_alvo'])>0 else "lote-margem-zero"}'>{float(lote['margem_alvo']):.1f}%</span></div>",
+                        f"<div style='background:{bg};padding:8px 4px;'><span class='lote-obs'>{str(lote['observacao'] or '')}</span></div>",
+                    ]):
+                        col.markdown(html, unsafe_allow_html=True)
+                    if row[-1].button("✏️", key=f"edit_btn_{lote_id}", help="Editar linha"):
+                        st.session_state["editing_lote"] = lote_id
+                        st.rerun()
+                else:
+                    row[0].markdown(f"<div style='padding:8px 4px;{border}'><span class='lote-id'>#{lote_id}</span></div>", unsafe_allow_html=True)
+                    e_sku    = row[1].text_input("",  value=str(lote["sku"]),     key=f"e_sku_{lote_id}",    label_visibility="collapsed")
+                    e_prod   = row[2].text_input("",  value=str(lote["produto"]), key=f"e_prod_{lote_id}",   label_visibility="collapsed")
+                    e_vig    = row[3].text_input("",  value=vig_str,              key=f"e_vig_{lote_id}",    label_visibility="collapsed", help="DD/MM/AAAA")
+                    e_qtdc   = row[4].number_input("", value=int(lote["qtd_comprada"] or 0), min_value=0, step=1, key=f"e_qtdc_{lote_id}", label_visibility="collapsed")
+                    e_qtdd   = row[5].number_input("", value=qtd_d, step=1.0, key=f"e_qtdd_{lote_id}", label_visibility="collapsed")
+                    e_custo  = row[6].number_input("", value=float(lote["custo_produto"] or 0), min_value=0.0, step=0.01, format="%.4f", key=f"e_custo_{lote_id}", label_visibility="collapsed")
+                    e_frete  = row[7].number_input("", value=float(lote["frete_fornecedor"] or 0), min_value=0.0, step=0.01, format="%.4f", key=f"e_frete_{lote_id}", label_visibility="collapsed")
+                    e_embal  = row[8].number_input("", value=float(lote["embalagem"] or 0), min_value=0.0, step=0.01, format="%.2f", key=f"e_embal_{lote_id}", label_visibility="collapsed")
+                    e_outros = row[9].number_input("", value=float(lote["outros_custos"] or 0), min_value=0.0, step=0.01, format="%.2f", key=f"e_outros_{lote_id}", label_visibility="collapsed")
+                    e_margem = row[10].number_input("", value=float(lote["margem_alvo"] or 0), min_value=0.0, step=0.1, format="%.1f", key=f"e_margem_{lote_id}", label_visibility="collapsed")
+                    e_obs    = row[11].text_input("", value=str(lote["observacao"] or ""), key=f"e_obs_{lote_id}", label_visibility="collapsed")
 
-                if row[-1].button("💾", key=f"save_btn_{lote_id}", help="Salvar"):
-                    try:
-                        from datetime import datetime as _dt
-                        vig_parsed = _dt.strptime(e_vig, "%d/%m/%Y").strftime("%Y-%m-%d")
-                    except Exception:
-                        vig_parsed = lote["vigencia"].strftime("%Y-%m-%d") if pd.notna(lote["vigencia"]) else None
-                    save_custo(str(user_id), {
-                        "id": lote_id, "sku": e_sku, "produto": e_prod,
-                        "vigencia": vig_parsed,
-                        "qtd_comprada": int(e_qtdc), "qtd_disponivel": float(e_qtdd),
-                        "custo_produto": round(float(e_custo), 4),
-                        "frete_fornecedor": round(float(e_frete), 4),
-                        "embalagem": round(float(e_embal), 4),
-                        "outros_custos": round(float(e_outros), 4),
-                        "margem_alvo": round(float(e_margem), 2),
-                        "observacao": e_obs,
-                    })
-                    st.session_state["editing_lote"] = None
-                    st.rerun()
+                    if row[-1].button("💾", key=f"save_btn_{lote_id}", help="Salvar"):
+                        try:
+                            from datetime import datetime as _dt
+                            vig_parsed = _dt.strptime(e_vig, "%d/%m/%Y").strftime("%Y-%m-%d")
+                        except Exception:
+                            vig_parsed = lote["vigencia"].strftime("%Y-%m-%d") if pd.notna(lote["vigencia"]) else None
+                        save_custo(str(user_id), {
+                            "id": lote_id, "sku": e_sku, "produto": e_prod,
+                            "vigencia": vig_parsed,
+                            "qtd_comprada": int(e_qtdc), "qtd_disponivel": float(e_qtdd),
+                            "custo_produto": round(float(e_custo), 4),
+                            "frete_fornecedor": round(float(e_frete), 4),
+                            "embalagem": round(float(e_embal), 4),
+                            "outros_custos": round(float(e_outros), 4),
+                            "margem_alvo": round(float(e_margem), 2),
+                            "observacao": e_obs,
+                        })
+                        st.session_state["editing_lote"] = None
+                        st.rerun()
 
-            st.markdown("<div class='lote-row-divider'></div>", unsafe_allow_html=True)
+                st.markdown("<div class='lote-row-divider'></div>", unsafe_allow_html=True)
 
-        st.markdown('</div>', unsafe_allow_html=True)
+            st.markdown('</div>', unsafe_allow_html=True)
 
-# ══════════════════════════════════════════
-# ABA: REGIME TRIBUTÁRIO
-# ══════════════════════════════════════════
-elif st.session_state["aba_ativa"] == "regime":
-    st.markdown("""<div class="hero">
+    # ══════════════════════════════════════════
+    # ABA: REGIME TRIBUTÁRIO
+    # ══════════════════════════════════════════
+    elif st.session_state["aba_ativa"] == "regime":
+        st.markdown("""<div class="hero">
         <h1 class="hero-title">Regime Tributário</h1>
         <div style="opacity:.85;font-size:15px;margin-top:8px;">Alíquotas por período — aplicadas automaticamente por data de venda</div>
     </div>""", unsafe_allow_html=True)
 
-    regime_df = load_regime(str(user_id))
+        regime_df = load_regime(str(user_id))
 
-    st.markdown('<div class="card">', unsafe_allow_html=True)
-    st.markdown("**➕ Novo regime / alíquota**")
-    with st.form("form_regime", clear_on_submit=True):
-        rc1, rc2, rc3 = st.columns(3)
-        with rc1:
-            vig_reg  = st.date_input("Vigência (a partir de)", value=date.today())
-        with rc2:
-            regime   = st.selectbox("Regime", ["Simples Nacional","Lucro Presumido","Lucro Real","MEI","Isento"])
-        with rc3:
-            aliquota = st.number_input("Alíquota (%)", min_value=0.0, max_value=100.0, step=0.01, format="%.2f")
-        if st.form_submit_button("💾 Salvar", type="primary", use_container_width=True):
-            save_regime(str(user_id), {
-                "vigencia": vig_reg.strftime("%Y-%m-%d"),
-                "regime": regime,
-                "aliquota": aliquota,
-            })
-            st.success(f"{regime} {aliquota:.2f}% a partir de {vig_reg.strftime('%d/%m/%Y')}")
-            st.rerun()
-    st.markdown('</div>', unsafe_allow_html=True)
-
-    if not regime_df.empty:
         st.markdown('<div class="card">', unsafe_allow_html=True)
-        st.markdown("**📋 Regimes cadastrados**")
-        exibir = regime_df[["id","vigencia","regime","aliquota"]].copy()
-        exibir["vigencia"]  = exibir["vigencia"].apply(lambda x: x.strftime("%d/%m/%Y") if pd.notna(x) else "–")
-        exibir["aliquota"]  = exibir["aliquota"].apply(lambda x: f"{float(x):.2f}%")
-        st.dataframe(exibir.rename(columns={"id":"ID","vigencia":"Vigência","regime":"Regime","aliquota":"Alíquota"}),
-                     use_container_width=True, hide_index=True)
+        st.markdown("**➕ Novo regime / alíquota**")
+        with st.form("form_regime", clear_on_submit=True):
+            rc1, rc2, rc3 = st.columns(3)
+            with rc1:
+                vig_reg  = st.date_input("Vigência (a partir de)", value=date.today())
+            with rc2:
+                regime   = st.selectbox("Regime", ["Simples Nacional","Lucro Presumido","Lucro Real","MEI","Isento"])
+            with rc3:
+                aliquota = st.number_input("Alíquota (%)", min_value=0.0, max_value=100.0, step=0.01, format="%.2f")
+            if st.form_submit_button("💾 Salvar", type="primary", use_container_width=True):
+                save_regime(str(user_id), {
+                    "vigencia": vig_reg.strftime("%Y-%m-%d"),
+                    "regime": regime,
+                    "aliquota": aliquota,
+                })
+                st.success(f"{regime} {aliquota:.2f}% a partir de {vig_reg.strftime('%d/%m/%Y')}")
+                st.rerun()
         st.markdown('</div>', unsafe_allow_html=True)
 
-# ══════════════════════════════════════════
-# ABA: CAIXA / CAPITAL
-# ══════════════════════════════════════════
-elif st.session_state["aba_ativa"] == "caixa":
+        if not regime_df.empty:
+            st.markdown('<div class="card">', unsafe_allow_html=True)
+            st.markdown("**📋 Regimes cadastrados**")
+            exibir = regime_df[["id","vigencia","regime","aliquota"]].copy()
+            exibir["vigencia"]  = exibir["vigencia"].apply(lambda x: x.strftime("%d/%m/%Y") if pd.notna(x) else "–")
+            exibir["aliquota"]  = exibir["aliquota"].apply(lambda x: f"{float(x):.2f}%")
+            st.dataframe(exibir.rename(columns={"id":"ID","vigencia":"Vigência","regime":"Regime","aliquota":"Alíquota"}),
+                         use_container_width=True, hide_index=True)
+            st.markdown('</div>', unsafe_allow_html=True)
 
-    CATEGORIAS_INTER = [
-        "Transferência do ML", "Fornecedor", "Frete / Logística",
-        "Mercado Ads", "Embalagem", "Operacional",
-        "Impostos / Taxas", "Pró-labore / Retirada", "Outros",
-        "🚫 Ignorar (não conta no caixa)",
-    ]
-    CAT_IGNORAR = "🚫 Ignorar (não conta no caixa)"
+    # ══════════════════════════════════════════
+    # ABA: CAIXA / CAPITAL
+    # ══════════════════════════════════════════
+    elif st.session_state["aba_ativa"] == "caixa":
+        @st.fragment
+        def render_caixa():
+            from datetime import date, timedelta
 
-    # ── Supabase helpers para extrato Inter ──
-    def load_extrato(uid):
-        sb = get_supabase()
-        resp = sb.table("extrato_inter").select("*").eq("user_id", uid).order("data", desc=True).execute()
-        if not resp.data:
-            return pd.DataFrame(columns=["id","data","valor","memo","categoria","conciliado","observacao"])
-        df = pd.DataFrame(resp.data)
-        df["data"]       = pd.to_datetime(df["data"], errors="coerce")
-        df["valor"]      = pd.to_numeric(df["valor"], errors="coerce").fillna(0)
-        df["conciliado"] = df["conciliado"].astype(bool)
-        # Neutraliza transferências internas (porquinho/CDB): aplicação e resgate
-        # não são entrada nem saída de caixa — o dinheiro só muda de "quadrado",
-        # mas continua na mesma conta. Preserva rendimento (descrição diferente).
-        if "memo" in df.columns:
-            _m = df["memo"].fillna("").str.strip().str.lower()
-            _transf = _m.str.startswith("aplicacao") | _m.str.startswith("aplicação") | _m.str.startswith("resgate")
-            df = df[~_transf].copy()
-        return df
-
-    def save_lancamento(uid, row):
-        sb = get_supabase()
-        sb.table("extrato_inter").upsert({"user_id": uid, **row}, on_conflict="user_id,id").execute()
-
-    def update_lancamento(uid, lancamento_id, categoria, observacao, conciliado):
-        sb = get_supabase()
-        sb.table("extrato_inter").update({
-            "categoria": categoria,
-            "observacao": observacao,
-            "conciliado": conciliado,
-        }).eq("user_id", uid).eq("id", lancamento_id).execute()
-
-    def load_agendamentos_inter(uid):
-        sb = get_supabase()
-        resp = sb.table("agendamentos_inter").select("*").eq("user_id", uid).order("data").execute()
-        if not resp.data:
-            return pd.DataFrame(columns=["id","data","valor","descricao","categoria","recorrente","pago"])
-        df = pd.DataFrame(resp.data)
-        df["data"]       = pd.to_datetime(df["data"], errors="coerce")
-        df["valor"]      = pd.to_numeric(df["valor"], errors="coerce").fillna(0)
-        df["pago"]       = df["pago"].astype(bool)
-        df["recorrente"] = df["recorrente"].astype(bool)
-        return df
-
-    def save_agendamento(uid, row):
-        sb = get_supabase()
-        sb.table("agendamentos_inter").insert({"user_id": uid, **row}).execute()
-
-    def excluir_agendamento(uid, ag_id):
-        sb = get_supabase()
-        sb.table("agendamentos_inter").delete().eq("user_id", uid).eq("id", str(ag_id)).execute()
-
-    def parse_ofx(content_bytes):
-        """Extrai lançamentos de um arquivo OFX/QFX."""
-        import re
-        text = content_bytes.decode("utf-8", errors="ignore")
-        rows = []
-        txs  = re.findall(r"<STMTTRN>(.*?)</STMTTRN>", text, re.S)
-        for tx in txs:
-            def get(tag):
-                pattern = r"<" + tag + r">([^<\n\r]+)"
-                m = re.search(pattern, tx)
-                return m.group(1).strip() if m else ""
-            dt_raw = get("DTPOSTED")
-            try:
-                dt = pd.to_datetime(dt_raw[:8], format="%Y%m%d")
-            except:
-                dt = None
-            valor = 0.0
-            try:
-                valor = float(get("TRNAMT").replace(",","."))
-            except:
-                pass
-            fitid = get("FITID") or get("REFNUM") or dt_raw
-            memo  = get("MEMO") or get("NAME") or ""
-            rows.append({"id": fitid, "data": dt, "valor": valor, "memo": memo,
-                         "categoria": "", "conciliado": False, "observacao": ""})
-        return pd.DataFrame(rows)
-
-    extrato_df    = load_extrato(str(user_id))
-    capital_df    = load_capital(str(user_id))
-    agend_df      = load_agendamentos_inter(str(user_id))
-
-    # ── Cards de resumo ──
-    # Para os TOTAIS, ignora lançamentos marcados como "Ignorar" (continuam na lista abaixo).
-    _calc_df = extrato_df.copy()
-    if not _calc_df.empty and "categoria" in _calc_df.columns:
-        _calc_df = _calc_df[_calc_df["categoria"] != CAT_IGNORAR]
-    entradas  = _calc_df[_calc_df["valor"] > 0]["valor"].sum() if not _calc_df.empty else 0.0
-    saidas    = _calc_df[_calc_df["valor"] < 0]["valor"].abs().sum() if not _calc_df.empty else 0.0
-    saldo     = _calc_df["valor"].sum() if not _calc_df.empty else 0.0
-    pendentes = extrato_df[~extrato_df["conciliado"]] if not extrato_df.empty and "conciliado" in extrato_df.columns else pd.DataFrame()
-    a_pagar   = agend_df[~agend_df["pago"]]["valor"].abs().sum() if not agend_df.empty and "pago" in agend_df.columns else 0.0
-
-    st.markdown(f"""
-    <div class="hero" style="min-height:auto;padding:28px 38px;">
-        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:24px;">
-            <div>
-                <div style="font-size:13px;font-weight:700;opacity:.85;">Banco Inter PJ</div>
-                <div style="font-size:28px;font-weight:900;">Caixa Inter</div>
-                <div style="margin-top:8px;">
-                    {"<span style=\'background:rgba(255,255,255,.2);border-radius:999px;padding:4px 12px;font-size:12px;font-weight:800;\'>✅ Tudo conciliado</span>" if len(pendentes)==0 else f"<span style=\'background:#F59E0B;color:#1F2937;border-radius:999px;padding:4px 12px;font-size:12px;font-weight:800;\'>⚠️ {len(pendentes)} pendentes</span>"}
-                </div>
-            </div>
-            <div style="display:flex;gap:32px;flex-wrap:wrap;">
-                <div style="text-align:center;">
-                    <div style="font-size:13px;font-weight:700;opacity:.85;">Entradas</div>
-                    <div style="font-size:28px;font-weight:900;">R$ {entradas:,.2f}</div>
-                </div>
-                <div style="text-align:center;">
-                    <div style="font-size:13px;font-weight:700;opacity:.85;">Saídas</div>
-                    <div style="font-size:28px;font-weight:900;">R$ {saidas:,.2f}</div>
-                </div>
-                <div style="text-align:center;">
-                    <div style="font-size:13px;font-weight:700;opacity:.85;">Saldo atual</div>
-                    <div style="font-size:28px;font-weight:900;">R$ {saldo:,.2f}</div>
-                </div>
-            </div>
-        </div>
-    </div>
-    """, unsafe_allow_html=True)
-
-    k1, k2, k3, k4 = st.columns(4)
-    k1.markdown(f"""<div class="kpi-card"><div class="kpi-title">Entradas</div><div class="kpi-value">R$ {entradas:,.2f}</div></div>""", unsafe_allow_html=True)
-    k2.markdown(f"""<div class="kpi-card"><div class="kpi-title">Saídas</div><div class="kpi-value" style="color:#EF4444;">R$ {saidas:,.2f}</div></div>""", unsafe_allow_html=True)
-    k3.markdown(f"""<div class="kpi-card"><div class="kpi-title">A Pagar</div><div class="kpi-value" style="color:#F59E0B;">R$ {a_pagar:,.2f}</div></div>""", unsafe_allow_html=True)
-    k4.markdown(f"""<div class="kpi-card"><div class="kpi-title">Saldo após pagamentos</div><div class="kpi-value" style="color:#7C3AED;">R$ {saldo - a_pagar:,.2f}</div></div>""", unsafe_allow_html=True)
-
-    st.markdown("<br>", unsafe_allow_html=True)
-
-    # ── Calendário de Recebimentos Futuros ──
-    st.markdown('<div class="card">', unsafe_allow_html=True)
-    st.markdown("**📅 Calendário de Recebimentos (Mercado Pago)**")
-    st.caption("Previsão de liberação do dinheiro das vendas dos últimos 90 dias, agrupado por dia.")
-    _rec_df = get_recebimentos_futuros(str(user_id), token[-8:] if token else "", token)
-    if _rec_df.empty:
-        st.info("Nenhum recebimento futuro previsto.")
-    else:
-        from datetime import date, timedelta
-        _hoje_d = date.today()
-        _total_futuro = float(_rec_df["valor"].sum())
-        _prox_7  = float(_rec_df[_rec_df["data"] <= _hoje_d + timedelta(days=7)]["valor"].sum())
-        _prox_30 = float(_rec_df[_rec_df["data"] <= _hoje_d + timedelta(days=30)]["valor"].sum())
-
-        r1, r2, r3 = st.columns(3)
-        r1.markdown(f"""<div class="kpi-card"><div class="kpi-title">Próximos 7 dias</div><div class="kpi-value" style="color:#16A34A;">R$ {_prox_7:,.2f}</div></div>""", unsafe_allow_html=True)
-        r2.markdown(f"""<div class="kpi-card"><div class="kpi-title">Próximos 30 dias</div><div class="kpi-value" style="color:#16A34A;">R$ {_prox_30:,.2f}</div></div>""", unsafe_allow_html=True)
-        r3.markdown(f"""<div class="kpi-card"><div class="kpi-title">Total a liberar</div><div class="kpi-value" style="color:#7C3AED;">R$ {_total_futuro:,.2f}</div></div>""", unsafe_allow_html=True)
-
-        st.markdown("<div style='height:12px;'></div>", unsafe_allow_html=True)
-
-        # Timeline dia a dia
-        _rec_df_view = _rec_df.copy()
-        _rec_df_view["Acumulado"] = _rec_df_view["valor"].cumsum()
-        _rec_df_view["Data"] = _rec_df_view["data"].astype(str)
-        _chart_rec = alt.Chart(_rec_df_view).mark_bar(color="#16A34A", cornerRadius=3).encode(
-            x=alt.X("Data:N", title=None, axis=alt.Axis(labelAngle=-45, labelFontSize=10)),
-            y=alt.Y("valor:Q", title="R$ a liberar", axis=alt.Axis(format=",.0f")),
-            tooltip=[
-                alt.Tooltip("Data:N", title="Dia"),
-                alt.Tooltip("valor:Q", title="Libera", format=",.2f"),
-                alt.Tooltip("Acumulado:Q", title="Acumulado até aqui", format=",.2f"),
+            CATEGORIAS_INTER = [
+                "Transferência do ML", "Fornecedor", "Frete / Logística",
+                "Mercado Ads", "Embalagem", "Operacional",
+                "Impostos / Taxas", "Pró-labore / Retirada", "Outros",
+                "🚫 Ignorar (não conta no caixa)",
             ]
-        ).properties(height=220)
-        st.altair_chart(_chart_rec, use_container_width=True)
+            CAT_IGNORAR = "🚫 Ignorar (não conta no caixa)"
 
-        # Tabela expandível
-        with st.expander(f"📋 Ver detalhamento dia a dia ({len(_rec_df)} datas)", expanded=False):
-            _rec_show = _rec_df.copy()
-            _rec_show["Data"]  = _rec_show["data"].apply(lambda d: d.strftime("%d/%m/%Y (%a)"))
-            _rec_show["Valor"] = _rec_show["valor"].apply(lambda v: f"R$ {v:,.2f}")
-            _rec_show["Acumulado"] = _rec_show["valor"].cumsum().apply(lambda v: f"R$ {v:,.2f}")
-            st.dataframe(_rec_show[["Data","Valor","Acumulado"]], hide_index=True, use_container_width=True)
-    st.markdown('</div>', unsafe_allow_html=True)
+            # ── Supabase helpers para extrato Inter ──
+            def load_extrato(uid):
+                sb = get_supabase()
+                resp = sb.table("extrato_inter").select("*").eq("user_id", uid).order("data", desc=True).execute()
+                if not resp.data:
+                    return pd.DataFrame(columns=["id","data","valor","memo","categoria","conciliado","observacao"])
+                df = pd.DataFrame(resp.data)
+                df["data"]       = pd.to_datetime(df["data"], errors="coerce")
+                df["valor"]      = pd.to_numeric(df["valor"], errors="coerce").fillna(0)
+                df["conciliado"] = df["conciliado"].astype(bool)
+                # Neutraliza transferências internas (porquinho/CDB): aplicação e resgate
+                # não são entrada nem saída de caixa — o dinheiro só muda de "quadrado",
+                # mas continua na mesma conta. Preserva rendimento (descrição diferente).
+                if "memo" in df.columns:
+                    _m = df["memo"].fillna("").str.strip().str.lower()
+                    _transf = _m.str.startswith("aplicacao") | _m.str.startswith("aplicação") | _m.str.startswith("resgate")
+                    df = df[~_transf].copy()
+                return df
 
-    st.markdown("<br>", unsafe_allow_html=True)
+            def save_lancamento(uid, row):
+                sb = get_supabase()
+                sb.table("extrato_inter").upsert({"user_id": uid, **row}, on_conflict="user_id,id").execute()
 
-    # ── Caixa Projetado (piso conservador) ──
-    st.markdown('<div class="card">', unsafe_allow_html=True)
-    st.markdown("**🔮 Caixa Projetado (piso conservador)**")
-    st.caption("Linha minimamente garantida: média móvel dos repasses dos últimos 15 dias × fator conservador, "
-               "projetada para os próximos 30 dias e descontando as contas agendadas. Tende a vir mais que o previsto.")
+            def update_lancamento(uid, lancamento_id, categoria, observacao, conciliado):
+                sb = get_supabase()
+                sb.table("extrato_inter").update({
+                    "categoria": categoria,
+                    "observacao": observacao,
+                    "conciliado": conciliado,
+                }).eq("user_id", uid).eq("id", lancamento_id).execute()
 
-    cfg1, cfg2 = st.columns([1, 1])
-    with cfg1:
-        caixa_inicial = st.number_input("💰 Caixa hoje (R$)", min_value=0.0, value=10000.0, step=500.0, key="cx_ini")
-    with cfg2:
-        haircut = st.slider("🛡️ Conservadorismo (% da média)", 50, 100, 78, key="cx_hair") / 100.0
+            def load_agendamentos_inter(uid):
+                sb = get_supabase()
+                resp = sb.table("agendamentos_inter").select("*").eq("user_id", uid).order("data").execute()
+                if not resp.data:
+                    return pd.DataFrame(columns=["id","data","valor","descricao","categoria","recorrente","pago"])
+                df = pd.DataFrame(resp.data)
+                df["data"]       = pd.to_datetime(df["data"], errors="coerce")
+                df["valor"]      = pd.to_numeric(df["valor"], errors="coerce").fillna(0)
+                df["pago"]       = df["pago"].astype(bool)
+                df["recorrente"] = df["recorrente"].astype(bool)
+                return df
 
-    _df_pass = get_repasses_passados(str(user_id), token[-8:] if token else "", token, dias=15)
-    if _df_pass.empty:
-        st.info("Ainda não há repasses liberados nos últimos 15 dias para calcular a média.")
-    else:
-        # média sobre 15 dias CORRIDOS (zeros dos dias sem repasse já embutidos na projeção futura)
-        media_15d_corridos = float(_df_pass["valor"].sum()) / 15.0
-        p25 = float(_df_pass["valor"].quantile(0.25))
-        piso_diario = media_15d_corridos * haircut
+            def save_agendamento(uid, row):
+                sb = get_supabase()
+                sb.table("agendamentos_inter").insert({"user_id": uid, **row}).execute()
 
-        # saídas datadas — vêm dos agendamentos do Inter, se houver.
-        # IMPORTANTE: só os NÃO pagos. Um agendamento pago já saiu do caixa;
-        # descontá-lo de novo no futuro contaria a saída em dobro.
-        saidas = {}
-        try:
-            _ag = load_agendamentos_inter(str(user_id))
-            if not _ag.empty:
-                _ag_pend = _ag[~_ag["pago"]] if "pago" in _ag.columns else _ag
-                for _, a in _ag_pend.iterrows():
-                    dt = pd.to_datetime(a["data"]).date()
-                    saidas[dt] = saidas.get(dt, 0.0) + abs(float(a["valor"]))
-        except Exception:
-            pass
+            def editar_agendamento(uid, ag):
+                """Abre o formulário da linha selecionada e atualiza o mesmo registro."""
+                estado = f"editar_agendamento_{uid}"
+                if str(st.session_state.get(estado, "")) != str(ag["id"]):
+                    return
+                chave = f"agendamento_{uid}_{ag['id']}"
+                categorias = list(CATEGORIAS_INTER)
+                categoria_atual = str(ag.get("categoria") or "")
+                if categoria_atual not in categorias:
+                    categorias.append(categoria_atual)
+                with st.form(f"form_editar_{chave}"):
+                    st.markdown("**Editar agendamento**")
+                    e1, e2 = st.columns(2)
+                    with e1:
+                        nova_data = st.date_input("Data vencimento", value=pd.to_datetime(ag["data"]).date(), key=f"data_{chave}")
+                        novo_valor = st.number_input("Valor (R$)", value=float(ag["valor"]), step=0.01, format="%.2f", key=f"valor_{chave}")
+                        nova_recorrencia = st.checkbox("Recorrente (mensal)", value=bool(ag["recorrente"]), key=f"rec_{chave}")
+                    with e2:
+                        nova_descricao = st.text_input("Descrição", value=str(ag.get("descricao") or ""), key=f"desc_{chave}")
+                        nova_categoria = st.selectbox("Categoria", categorias, index=categorias.index(categoria_atual), key=f"cat_{chave}")
+                        novo_pago = st.checkbox("Pago", value=bool(ag["pago"]), key=f"pago_{chave}")
+                    b1, b2 = st.columns(2)
+                    salvar = b1.form_submit_button("💾 Salvar alterações", type="primary", use_container_width=True)
+                    cancelar = b2.form_submit_button("Cancelar", use_container_width=True)
+                if cancelar:
+                    st.session_state.pop(estado, None)
+                    st.rerun(scope="fragment")
+                if salvar:
+                    if novo_valor == 0 or not nova_descricao.strip():
+                        st.error("Informe um valor diferente de zero e uma descrição.")
+                    else:
+                        try:
+                            get_supabase().table("agendamentos_inter").update({
+                                "data": nova_data.strftime("%Y-%m-%d"),
+                                "valor": novo_valor,
+                                "descricao": nova_descricao.strip(),
+                                "categoria": nova_categoria,
+                                "recorrente": nova_recorrencia,
+                                "pago": novo_pago,
+                            }).eq("user_id", uid).eq("id", str(ag["id"])).execute()
+                        except Exception:
+                            st.error("Não foi possível salvar. Suas alterações continuam no formulário; tente novamente.")
+                        else:
+                            st.session_state.pop(estado, None)
+                            st.rerun(scope="fragment")
 
-        proj = projetar_caixa(caixa_inicial, piso_diario, saidas_por_dia=saidas, horizonte_dias=30)
+            def abrir_edicao_agendamento(uid, ag_id):
+                # Limpa os campos da edição anterior para carregar os dados atuais.
+                prefixo = f"agendamento_{uid}_{ag_id}"
+                for campo in ("data", "valor", "rec", "desc", "cat", "pago"):
+                    st.session_state.pop(f"{campo}_{prefixo}", None)
+                st.session_state[f"editar_agendamento_{uid}"] = str(ag_id)
 
-        saldo_min = float(proj["saldo"].min())
-        dia_min   = proj.loc[proj["saldo"].idxmin(), "data"]
-        saldo_fim = float(proj["saldo"].iloc[-1])
-        cor_min   = "#16A34A" if saldo_min >= 0 else "#DC2626"
+            def excluir_agendamento(uid, ag_id):
+                sb = get_supabase()
+                sb.table("agendamentos_inter").delete().eq("user_id", uid).eq("id", str(ag_id)).execute()
 
-        k1, k2, k3 = st.columns(3)
-        k1.markdown(f"""<div class="kpi-card"><div class="kpi-title">Piso de entrada/dia</div><div class="kpi-value">R$ {piso_diario:,.0f}</div></div>""", unsafe_allow_html=True)
-        k2.markdown(f"""<div class="kpi-card"><div class="kpi-title">Menor saldo (30d)</div><div class="kpi-value" style="color:{cor_min};">R$ {saldo_min:,.0f}</div><div class="kpi-title">em {dia_min.strftime('%d/%m')}</div></div>""", unsafe_allow_html=True)
-        k3.markdown(f"""<div class="kpi-card"><div class="kpi-title">Saldo em 30 dias</div><div class="kpi-value">R$ {saldo_fim:,.0f}</div></div>""", unsafe_allow_html=True)
+            def parse_ofx(content_bytes):
+                """Extrai lançamentos de um arquivo OFX/QFX."""
+                import re
+                text = content_bytes.decode("utf-8", errors="ignore")
+                rows = []
+                txs  = re.findall(r"<STMTTRN>(.*?)</STMTTRN>", text, re.S)
+                for tx in txs:
+                    def get(tag):
+                        pattern = r"<" + tag + r">([^<\n\r]+)"
+                        m = re.search(pattern, tx)
+                        return m.group(1).strip() if m else ""
+                    dt_raw = get("DTPOSTED")
+                    try:
+                        dt = pd.to_datetime(dt_raw[:8], format="%Y%m%d")
+                    except:
+                        dt = None
+                    valor = 0.0
+                    try:
+                        valor = float(get("TRNAMT").replace(",","."))
+                    except:
+                        pass
+                    fitid = get("FITID") or get("REFNUM") or dt_raw
+                    memo  = get("MEMO") or get("NAME") or ""
+                    rows.append({"id": fitid, "data": dt, "valor": valor, "memo": memo,
+                                 "categoria": "", "conciliado": False, "observacao": ""})
+                return pd.DataFrame(rows)
 
-        if saldo_min < 0:
-            st.error(f"⚠️ No piso conservador, o caixa fica negativo em {dia_min.strftime('%d/%m')} "
-                     f"(R$ {saldo_min:,.0f}). Vale antecipar recebíveis ou renegociar uma conta desse dia.")
+            extrato_df    = load_extrato(str(user_id))
+            capital_df    = load_capital(str(user_id))
+            agend_df      = load_agendamentos_inter(str(user_id))
 
-        st.caption(f"💡 Média 15d (corridos): R$ {media_15d_corridos:,.0f}/dia · "
-                   f"seu P25 (dia ruim típico) é R$ {p25:,.0f}. Se o P25 ficar perto do piso, seus {int(haircut*100)}% estão calibrados pelos seus dados.")
+            # ── Cards de resumo ──
+            # Para os TOTAIS, ignora lançamentos marcados como "Ignorar" (continuam na lista abaixo).
+            _calc_df = extrato_df.copy()
+            if not _calc_df.empty and "categoria" in _calc_df.columns:
+                _calc_df = _calc_df[_calc_df["categoria"] != CAT_IGNORAR]
+            entradas  = _calc_df[_calc_df["valor"] > 0]["valor"].sum() if not _calc_df.empty else 0.0
+            saidas    = _calc_df[_calc_df["valor"] < 0]["valor"].abs().sum() if not _calc_df.empty else 0.0
+            saldo     = _calc_df["valor"].sum() if not _calc_df.empty else 0.0
+            pendentes = extrato_df[~extrato_df["conciliado"]] if not extrato_df.empty and "conciliado" in extrato_df.columns else pd.DataFrame()
+            a_pagar   = agend_df[~agend_df["pago"]]["valor"].abs().sum() if not agend_df.empty and "pago" in agend_df.columns else 0.0
 
-        # gráfico: curva do piso nos 30 dias + linha do zero
-        _pv = proj.copy()
-        _pv["Data"] = _pv["data"].astype(str)
-        _linha_zero = alt.Chart(pd.DataFrame({"y": [0]})).mark_rule(color="#DC2626", strokeDash=[4, 4]).encode(y="y:Q")
-        _area = alt.Chart(_pv).mark_area(opacity=0.22, color="#7C3AED").encode(
-            x=alt.X("Data:N", title=None, axis=alt.Axis(labelAngle=-45, labelFontSize=9)),
-            y=alt.Y("saldo:Q", title="Saldo mínimo projetado (R$)", axis=alt.Axis(format=",.0f")),
-            tooltip=[alt.Tooltip("Data:N"), alt.Tooltip("entra:Q", title="Entra (piso)", format=",.0f"),
-                     alt.Tooltip("sai:Q", title="Sai", format=",.0f"),
-                     alt.Tooltip("saldo:Q", title="Saldo", format=",.0f")]
-        ).properties(height=240)
-        st.altair_chart(_area + _linha_zero, use_container_width=True)
-
-        # tabela dia a dia em portlet com scroll (altura fixa)
-        with st.expander("📋 Ver projeção dia a dia", expanded=False):
-            _show = proj.copy()
-            _show["Data"] = _show["data"].apply(lambda d: d.strftime("%d/%m/%Y (%a)"))
-            for c in ["entra", "sai", "saldo"]:
-                _show[c] = _show[c].apply(lambda v: f"R$ {v:,.2f}")
-            st.dataframe(
-                _show[["Data", "entra", "sai", "saldo"]].rename(
-                    columns={"entra": "Entra (piso)", "sai": "Sai", "saldo": "Saldo"}),
-                hide_index=True, use_container_width=True, height=320)
-    st.markdown('</div>', unsafe_allow_html=True)
-
-    st.markdown("<br>", unsafe_allow_html=True)
-
-    # ── Upload OFX ──
-    st.markdown('<div class="card">', unsafe_allow_html=True)
-    st.markdown("**📂 Importar Extrato Inter (OFX)**")
-    st.caption("Importe o extrato do Banco Inter PJ em formato OFX. Lançamentos novos são adicionados automaticamente sem duplicar.")
-    ofx_file = st.file_uploader("Selecione o arquivo OFX", type=["ofx","qfx"], key="ofx_upload")
-    if ofx_file:
-        novos_df = parse_ofx(ofx_file.read())
-        ids_existentes = set(extrato_df["id"].astype(str)) if not extrato_df.empty else set()
-        novos = novos_df[~novos_df["id"].astype(str).isin(ids_existentes)]
-        if novos.empty:
-            st.info("Nenhum lançamento novo encontrado — extrato já importado.")
-        else:
-            st.success(f"{len(novos)} novos lançamentos encontrados.")
-            if st.button(f"✅ Importar {len(novos)} lançamentos", type="primary"):
-                for _, row in novos.iterrows():
-                    save_lancamento(str(user_id), {
-                        "id":          str(row["id"]),
-                        "data":        row["data"].strftime("%Y-%m-%d") if pd.notna(row["data"]) else None,
-                        "valor":       float(row["valor"]),
-                        "memo":        str(row["memo"]),
-                        "categoria":   "",
-                        "conciliado":  False,
-                        "observacao":  "",
-                    })
-                st.success("Extrato importado!")
-                st.rerun()
-    st.markdown('</div>', unsafe_allow_html=True)
-
-    # ── Conciliação do Extrato ──
-    st.markdown('<div class="card">', unsafe_allow_html=True)
-    pendentes_count = len(extrato_df[~extrato_df["conciliado"]]) if not extrato_df.empty and "conciliado" in extrato_df.columns else 0
-    total_count = len(extrato_df) if not extrato_df.empty else 0
-    _status_label = f"· {pendentes_count} pendentes" if pendentes_count > 0 else "· tudo conciliado ✅"
-    with st.expander(f"📋 Conciliação do Extrato — {total_count} lançamentos {_status_label}", expanded=False):
-        st.caption("Categorize cada lançamento. Entradas em verde, saídas em vermelho. Marque como conciliado após identificar.")
-        if extrato_df.empty:
-            st.info("Nenhum lançamento importado ainda. Faça upload do OFX acima.")
-        else:
-            # Filtros
-            fc1, fc2 = st.columns(2)
-            with fc1:
-                filtro_status = st.radio("Filtrar por:", ["Todos", "Pendentes", "Conciliados"],
-                                         horizontal=True, key="filtro_conciliacao")
-            with fc2:
-                filtro_cat = st.selectbox("Categoria:", ["Todas"] + CATEGORIAS_INTER, key="filtro_cat")
-
-            df_show = extrato_df.copy()
-            if filtro_status == "Pendentes":
-                df_show = df_show[~df_show["conciliado"]]
-            elif filtro_status == "Conciliados":
-                df_show = df_show[df_show["conciliado"]]
-            if filtro_cat != "Todas":
-                df_show = df_show[df_show["categoria"] == filtro_cat]
-
-            st.markdown(f"**{len(df_show)} lançamentos**")
-
-            # Tabela de conciliação
-            for idx, row in df_show.iterrows():
-                cor_val = "#16A34A" if row["valor"] >= 0 else "#DC2626"
-                sinal   = "+" if row["valor"] >= 0 else ""
-                concil  = row["conciliado"]
-                bg      = "#F0FDF4" if concil else "white"
-
-                with st.container():
-                    c1, c2, c3, c4, c5 = st.columns([1.2, 1, 3, 2, 1.5])
-                    with c1:
-                        st.markdown(f"<div style='padding:8px 0;font-size:13px;color:#64748B;'>{pd.to_datetime(row['data']).strftime('%d/%m/%Y') if pd.notna(row['data']) else '–'}</div>", unsafe_allow_html=True)
-                    with c2:
-                        st.markdown(f"<div style='padding:8px 0;font-weight:800;color:{cor_val};'>{sinal}R$ {abs(row['valor']):,.2f}</div>", unsafe_allow_html=True)
-                    with c3:
-                        st.markdown(f"<div style='padding:8px 0;font-size:13px;color:#0F172A;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;'>{str(row['memo'])[:60]}</div>", unsafe_allow_html=True)
-                    with c4:
-                        cat_sel = st.selectbox("", [""] + CATEGORIAS_INTER,
-                                               index=([""] + CATEGORIAS_INTER).index(row["categoria"]) if row["categoria"] in CATEGORIAS_INTER else 0,
-                                               key=f"cat_{row['id']}", label_visibility="collapsed")
-                    with c5:
-                        concil_btn = st.checkbox("✅ Conciliado", value=bool(concil), key=f"conc_{row['id']}")
-
-                    obs_key = f"obs_{row['id']}"
-                    obs_val = st.text_input("", value=str(row["observacao"] or ""),
-                                            placeholder="Observação (opcional)",
-                                            key=obs_key, label_visibility="collapsed")
-
-                    if cat_sel != row["categoria"] or concil_btn != concil or obs_val != str(row["observacao"] or ""):
-                        update_lancamento(str(user_id), str(row["id"]), cat_sel, obs_val, concil_btn)
-                        st.rerun()
-
-                    st.markdown("<hr style='margin:4px 0;border:none;border-top:1px solid #F1F5F9;'>", unsafe_allow_html=True)
-
-    st.markdown('</div>', unsafe_allow_html=True)
-
-
-    # ── Agendamentos ──
-    st.markdown('<div class="card">', unsafe_allow_html=True)
-    st.markdown('<div class="small-title">Agendamentos</div>', unsafe_allow_html=True)
-
-    with st.expander("➕ Novo agendamento"):
-        with st.form("form_agend", clear_on_submit=True):
-            ag1, ag2, ag3 = st.columns(3)
-            with ag1:
-                ag_data  = st.date_input("Data vencimento", value=date.today())
-                ag_valor = st.number_input("Valor (R$)", step=0.01, format="%.2f")
-            with ag2:
-                ag_desc  = st.text_input("Descrição")
-                ag_cat   = st.selectbox("Categoria", CATEGORIAS_INTER)
-            with ag3:
-                ag_rec   = st.checkbox("Recorrente (mensal)")
-            if st.form_submit_button("💾 Agendar", type="primary", use_container_width=True):
-                if ag_valor == 0 or not ag_desc:
-                    st.error("Informe valor e descrição.")
-                else:
-                    save_agendamento(str(user_id), {
-                        "data": ag_data.strftime("%Y-%m-%d"),
-                        "valor": ag_valor,
-                        "descricao": ag_desc,
-                        "categoria": ag_cat,
-                        "recorrente": ag_rec,
-                        "pago": False,
-                    })
-                    st.success("Agendamento salvo!")
-                    st.rerun()
-
-    if not agend_df.empty:
-        for _, ag in agend_df[~agend_df["pago"]].iterrows():
-            venc = pd.to_datetime(ag["data"])
-            dias = (venc - pd.Timestamp.now()).days
-            cor  = "#EF4444" if dias < 0 else "#F59E0B" if dias <= 3 else "#64748B"
-            ac1, ac2, ac3, ac4 = st.columns([1.5, 3, 1.5, 1])
-            with ac1:
-                st.markdown(f"<div style='color:{cor};font-weight:800;font-size:13px;padding:6px 0;'>{venc.strftime('%d/%m/%Y')}</div>", unsafe_allow_html=True)
-            with ac2:
-                st.markdown(f"<div style='padding:6px 0;font-size:13px;'>{ag['descricao']} <span style='color:#94A3B8;'>{ag['categoria']}</span></div>", unsafe_allow_html=True)
-            with ac3:
-                st.markdown(f"<div style='color:#EF4444;font-weight:800;padding:6px 0;'>R$ {abs(ag['valor']):,.2f}</div>", unsafe_allow_html=True)
-            with ac4:
-                if st.button("✅ Pago", key=f"pago_{ag['id']}"):
-                    get_supabase().table("agendamentos_inter").update({"pago": True}).eq("id", str(ag["id"])).execute()
-                    st.rerun()
-    else:
-        st.info("Nenhum agendamento pendente.")
-
-    # Agendamentos JÁ PAGOS — ficam ocultos da lista principal, mas podem ser
-    # excluídos aqui (ex.: lançamento duplicado marcado como pago por engano).
-    if not agend_df.empty and "pago" in agend_df.columns:
-        _pagos = agend_df[agend_df["pago"] == True]
-        if not _pagos.empty:
-            with st.expander(f"✅ Agendamentos pagos ({len(_pagos)}) — clique para ver ou excluir"):
-                for _, ag in _pagos.iterrows():
-                    venc = pd.to_datetime(ag["data"])
-                    pc1, pc2, pc3, pc4 = st.columns([1.5, 3, 1.5, 1])
-                    with pc1:
-                        st.markdown(f"<div style='color:#64748B;font-size:13px;padding:6px 0;'>{venc.strftime('%d/%m/%Y')}</div>", unsafe_allow_html=True)
-                    with pc2:
-                        st.markdown(f"<div style='padding:6px 0;font-size:13px;'>{ag['descricao']} <span style='color:#94A3B8;'>{ag['categoria']}</span></div>", unsafe_allow_html=True)
-                    with pc3:
-                        st.markdown(f"<div style='color:#16A34A;font-weight:800;padding:6px 0;'>R$ {abs(ag['valor']):,.2f} ✓</div>", unsafe_allow_html=True)
-                    with pc4:
-                        if st.button("🗑️ Excluir", key=f"del_{ag['id']}"):
-                            excluir_agendamento(str(user_id), ag["id"])
-                            st.rerun()
-    st.markdown('</div>', unsafe_allow_html=True)
-
-    # ── Capital Investido ──
-    st.markdown('<div class="card">', unsafe_allow_html=True)
-    st.markdown('<div class="small-title">Capital Investido & ROI</div>', unsafe_allow_html=True)
-
-    with st.expander("➕ Registrar aporte / retirada"):
-        with st.form("form_capital", clear_on_submit=True):
-            cap1, cap2 = st.columns(2)
-            with cap1:
-                cap_data  = st.date_input("Data", value=date.today())
-                cap_valor = st.number_input("Valor (R$) — negativo para retirada", step=0.01, format="%.2f")
-            with cap2:
-                cap_desc = st.text_input("Descrição", placeholder="ex: Compra lote S_001")
-                cap_cat  = st.selectbox("Categoria", ["Compra de estoque","Taxa/Tarifa","Retirada","Aporte","Outro"])
-            if st.form_submit_button("💾 Registrar", type="primary", use_container_width=True):
-                if cap_valor == 0:
-                    st.error("Valor não pode ser zero.")
-                else:
-                    save_capital(str(user_id), {
-                        "data": cap_data.strftime("%Y-%m-%d"),
-                        "valor": cap_valor,
-                        "descricao": cap_desc,
-                        "categoria": cap_cat,
-                    })
-                    st.success(f"R$ {cap_valor:.2f} registrado.")
-                    st.rerun()
-
-    if not capital_df.empty:
-        total_inv   = capital_df[capital_df["valor"] > 0]["valor"].sum()
-        total_ret   = capital_df[capital_df["valor"] < 0]["valor"].abs().sum()
-        saldo_cap   = capital_df["valor"].sum()
-        # Lucro acumulado — usa session_state se disponível (calculado na aba financeiro)
-        lucro_acum  = st.session_state.get("lucro_acumulado", 0.0)
-        roi         = (lucro_acum / total_inv * 100) if total_inv > 0 else 0.0
-        cor_roi     = "#16A34A" if roi >= 0 else "#DC2626"
-
-        # Calcula estoque em caixa
-        sb = get_supabase()
-        estoq_resp = sb.table("custos_sku").select("sku,custo_produto,qtd_disponivel").eq("user_id", str(user_id)).gt("qtd_disponivel", 0).execute()
-        estoque_caixa = sum(float(r["qtd_disponivel"]) * float(r["custo_produto"]) for r in (estoq_resp.data or []))
-        qtd_estoque   = sum(float(r["qtd_disponivel"]) for r in (estoq_resp.data or []))
-
-        # Média de vendas 15 dias — só conta qtd, NÃO processa FIFO
-        import zoneinfo as _tz
-        _agora = datetime.now(_tz.ZoneInfo("America/Sao_Paulo"))
-        _d15   = _agora - timedelta(days=15)
-        _from  = _d15.strftime("%Y-%m-%dT%H:%M:%S.000-03:00")
-        _to    = _agora.strftime("%Y-%m-%dT%H:%M:%S.000-03:00")
-        with st.spinner("Calculando média de vendas (15 dias)..."):
-            _orders15 = get_orders(str(user_id), token, _from, _to)
-        qtd_15d = sum(
-            int(item.get("quantity", 1) or 1)
-            for o in _orders15 if o.get("status") != "cancelled"
-            for item in o.get("order_items", [])
-        )
-        media_diaria = qtd_15d / 15
-        dias_estoque = int(qtd_estoque / media_diaria) if media_diaria > 0 else 0
-        cor_dias = "#16A34A" if dias_estoque >= 20 else "#F59E0B" if dias_estoque >= 10 else "#DC2626"
-
-        ci1, ci2, ci3 = st.columns(3)
-        ci1.markdown(f"""<div style="background:#F8FAFC;border:1px solid #E2E8F0;border-radius:16px;padding:24px;text-align:center;">
-            <div style="font-size:11px;font-weight:800;color:#64748B;text-transform:uppercase;letter-spacing:.5px;margin-bottom:8px;">Total Investido</div>
-            <div style="font-size:32px;font-weight:900;color:#0F172A;letter-spacing:-1px;">R$ {total_inv:,.2f}</div>
-        </div>""", unsafe_allow_html=True)
-        ci2.markdown(f"""<div style="background:#FFF7ED;border:1px solid #FED7AA;border-radius:16px;padding:24px;text-align:center;">
-            <div style="font-size:11px;font-weight:800;color:#C2410C;text-transform:uppercase;letter-spacing:.5px;margin-bottom:8px;">Estoque em Caixa</div>
-            <div style="font-size:32px;font-weight:900;color:#0F172A;letter-spacing:-1px;">R$ {estoque_caixa:,.2f}</div>
-            <div style="font-size:12px;color:#92400E;margin-top:4px;font-weight:600;">{int(qtd_estoque)} unidades disponíveis</div>
-        </div>""", unsafe_allow_html=True)
-        ci3.markdown(f"""<div style="background:#F8FAFC;border:1px solid #E2E8F0;border-radius:16px;padding:24px;text-align:center;">
-            <div style="font-size:11px;font-weight:800;color:#64748B;text-transform:uppercase;letter-spacing:.5px;margin-bottom:8px;">Dias de Estoque</div>
-            <div style="font-size:40px;font-weight:900;color:{cor_dias};letter-spacing:-1px;">{dias_estoque}</div>
-            <div style="font-size:12px;color:#64748B;margin-top:4px;font-weight:600;">média {media_diaria:.1f} un/dia (15d)</div>
-        </div>""", unsafe_allow_html=True)
-        st.markdown("<br>", unsafe_allow_html=True)
-
-        # Tabela de lançamentos estilizada
-        linhas_cap = ""
-        for _, row in capital_df.sort_values("data", ascending=False).iterrows():
-            val  = float(row["valor"])
-            cor  = "#16A34A" if val >= 0 else "#DC2626"
-            sinal = "+" if val >= 0 else ""
-            data_fmt = pd.to_datetime(row["data"]).strftime("%d/%m/%Y") if pd.notna(row["data"]) else "–"
-            linhas_cap += f"""
-            <tr style="border-bottom:1px solid #F1F5F9;">
-                <td style="padding:14px 12px;color:#64748B;font-size:13px;">{data_fmt}</td>
-                <td style="padding:14px 12px;font-weight:600;color:#0F172A;">{row.get('descricao','')}</td>
-                <td style="padding:14px 12px;">
-                    <span style="background:#EDE9FE;color:#6D28D9;border-radius:999px;padding:3px 10px;font-size:12px;font-weight:700;">
-                        {row.get('categoria','')}
-                    </span>
-                </td>
-                <td style="padding:14px 12px;text-align:right;font-weight:800;color:{cor};">{sinal}R$ {abs(val):,.2f}</td>
-            </tr>"""
-
-        st.markdown(f"""
-        <div style="border-radius:16px;border:1px solid #E7ECF5;overflow:hidden;">
-            <table style="width:100%;border-collapse:collapse;font-family:'Inter',sans-serif;font-size:14px;">
-                <thead>
-                    <tr style="background:#F8FAFC;border-bottom:2px solid #E2E8F0;">
-                        <th style="padding:12px;text-align:left;color:#64748B;font-size:11px;font-weight:800;text-transform:uppercase;">Data</th>
-                        <th style="padding:12px;text-align:left;color:#64748B;font-size:11px;font-weight:800;text-transform:uppercase;">Descrição</th>
-                        <th style="padding:12px;text-align:left;color:#64748B;font-size:11px;font-weight:800;text-transform:uppercase;">Categoria</th>
-                        <th style="padding:12px;text-align:right;color:#64748B;font-size:11px;font-weight:800;text-transform:uppercase;">Valor</th>
-                    </tr>
-                </thead>
-                <tbody>{linhas_cap}</tbody>
-            </table>
+            st.markdown(f"""
+        <div class="hero" style="min-height:auto;padding:28px 38px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:24px;">
+                <div>
+                    <div style="font-size:13px;font-weight:700;opacity:.85;">Banco Inter PJ</div>
+                    <div style="font-size:28px;font-weight:900;">Caixa Inter</div>
+                    <div style="margin-top:8px;">
+                        {"<span style=\'background:rgba(255,255,255,.2);border-radius:999px;padding:4px 12px;font-size:12px;font-weight:800;\'>✅ Tudo conciliado</span>" if len(pendentes)==0 else f"<span style=\'background:#F59E0B;color:#1F2937;border-radius:999px;padding:4px 12px;font-size:12px;font-weight:800;\'>⚠️ {len(pendentes)} pendentes</span>"}
+                    </div>
+                </div>
+                <div style="display:flex;gap:32px;flex-wrap:wrap;">
+                    <div style="text-align:center;">
+                        <div style="font-size:13px;font-weight:700;opacity:.85;">Entradas</div>
+                        <div style="font-size:28px;font-weight:900;">R$ {entradas:,.2f}</div>
+                    </div>
+                    <div style="text-align:center;">
+                        <div style="font-size:13px;font-weight:700;opacity:.85;">Saídas</div>
+                        <div style="font-size:28px;font-weight:900;">R$ {saidas:,.2f}</div>
+                    </div>
+                    <div style="text-align:center;">
+                        <div style="font-size:13px;font-weight:700;opacity:.85;">Saldo atual</div>
+                        <div style="font-size:28px;font-weight:900;">R$ {saldo:,.2f}</div>
+                    </div>
+                </div>
+            </div>
         </div>
         """, unsafe_allow_html=True)
 
-    else:
-        st.info("Nenhum lançamento registrado ainda. Use o formulário acima para começar.")
-    st.markdown('</div>', unsafe_allow_html=True)
+            k1, k2, k3, k4 = st.columns(4)
+            k1.markdown(f"""<div class="kpi-card"><div class="kpi-title">Entradas</div><div class="kpi-value">R$ {entradas:,.2f}</div></div>""", unsafe_allow_html=True)
+            k2.markdown(f"""<div class="kpi-card"><div class="kpi-title">Saídas</div><div class="kpi-value" style="color:#EF4444;">R$ {saidas:,.2f}</div></div>""", unsafe_allow_html=True)
+            k3.markdown(f"""<div class="kpi-card"><div class="kpi-title">A Pagar</div><div class="kpi-value" style="color:#F59E0B;">R$ {a_pagar:,.2f}</div></div>""", unsafe_allow_html=True)
+            k4.markdown(f"""<div class="kpi-card"><div class="kpi-title">Saldo após pagamentos</div><div class="kpi-value" style="color:#7C3AED;">R$ {saldo - a_pagar:,.2f}</div></div>""", unsafe_allow_html=True)
 
-# ══════════════════════════════════════════
-# ABA: FECHAMENTO MENSAL
-# ══════════════════════════════════════════
-elif st.session_state["aba_ativa"] == "fechamento":
-    import calendar
-    from datetime import date as _date
+            st.markdown("<br>", unsafe_allow_html=True)
 
-    # ── Funções Supabase para fechamentos ──
-    def get_fechamentos(uid):
-        try:
-            r = get_supabase().table("fechamentos_mensais")\
-                .select("*").eq("user_id", uid).order("ano_mes", desc=True).execute()
-            return r.data or []
-        except Exception:
-            return []
+            # ── Calendário de Recebimentos Futuros ──
+            st.markdown('<div class="card">', unsafe_allow_html=True)
+            st.markdown("**📅 Calendário de Recebimentos (Mercado Pago)**")
+            st.caption("Previsão de liberação do dinheiro das vendas dos últimos 90 dias, agrupado por dia.")
+            _rec_df = get_recebimentos_futuros(str(user_id), token[-8:] if token else "", token)
+            if _rec_df.empty:
+                st.info("Nenhum recebimento futuro previsto.")
+            else:
+                from datetime import date, timedelta
+                _hoje_d = datetime.now(__import__("zoneinfo").ZoneInfo("America/Sao_Paulo")).date()
+                _total_futuro = float(_rec_df["valor"].sum())
+                _prox_7  = float(_rec_df[(_rec_df["data"] >= _hoje_d) & (_rec_df["data"] <= _hoje_d + timedelta(days=7))]["valor"].sum())
+                _prox_30 = float(_rec_df[(_rec_df["data"] >= _hoje_d) & (_rec_df["data"] < _hoje_d + timedelta(days=30))]["valor"].sum())
 
-    def save_fechamento(uid, dados):
-        sb = get_supabase()
-        payload = {"user_id": uid, **dados}
-        try:
-            r = sb.table("fechamentos_mensais").upsert(payload).execute()
-            st.session_state["fech_erro"] = None
-            return True
-        except Exception as e1:
+                r1, r2, r3 = st.columns(3)
+                r1.markdown(f"""<div class="kpi-card"><div class="kpi-title">Hoje + próximos 7 dias</div><div class="kpi-value" style="color:#16A34A;">R$ {_prox_7:,.2f}</div></div>""", unsafe_allow_html=True)
+                r2.markdown(f"""<div class="kpi-card"><div class="kpi-title">Próximos 30 dias</div><div class="kpi-value" style="color:#16A34A;">R$ {_prox_30:,.2f}</div></div>""", unsafe_allow_html=True)
+                r3.markdown(f"""<div class="kpi-card"><div class="kpi-title">Total a liberar</div><div class="kpi-value" style="color:#7C3AED;">R$ {_total_futuro:,.2f}</div></div>""", unsafe_allow_html=True)
+
+                st.markdown("<div style='height:12px;'></div>", unsafe_allow_html=True)
+
+                # Timeline dia a dia
+                _rec_df_view = _rec_df.copy()
+                _rec_df_view["Acumulado"] = _rec_df_view["valor"].cumsum()
+                _rec_df_view["Data"] = _rec_df_view["data"].astype(str)
+                _chart_rec = alt.Chart(_rec_df_view).mark_bar(color="#16A34A", cornerRadius=3).encode(
+                    x=alt.X("Data:N", title=None, axis=alt.Axis(labelAngle=-45, labelFontSize=10)),
+                    y=alt.Y("valor:Q", title="R$ a liberar", axis=alt.Axis(format=",.0f")),
+                    tooltip=[
+                        alt.Tooltip("Data:N", title="Dia"),
+                        alt.Tooltip("valor:Q", title="Libera", format=",.2f"),
+                        alt.Tooltip("Acumulado:Q", title="Acumulado até aqui", format=",.2f"),
+                    ]
+                ).properties(height=220)
+                st.altair_chart(_chart_rec, use_container_width=True)
+
+                # Tabela expandível
+                with st.expander(f"📋 Ver detalhamento dia a dia ({len(_rec_df)} datas)", expanded=False):
+                    _rec_show = _rec_df.copy()
+                    _rec_show["Data"]  = _rec_show["data"].apply(lambda d: d.strftime("%d/%m/%Y (%a)"))
+                    _rec_show["Valor"] = _rec_show["valor"].apply(lambda v: f"R$ {v:,.2f}")
+                    _rec_show["Acumulado"] = _rec_show["valor"].cumsum().apply(lambda v: f"R$ {v:,.2f}")
+                    st.dataframe(_rec_show[["Data","Valor","Acumulado"]], hide_index=True, use_container_width=True)
+            st.markdown('</div>', unsafe_allow_html=True)
+
+            st.markdown("<br>", unsafe_allow_html=True)
+
+
+            @st.fragment
+            def render_simulacao_caixa(agendamentos):
+                from zoneinfo import ZoneInfo
+                hoje = datetime.now(ZoneInfo("America/Sao_Paulo")).date()
+                st.markdown("**🔮 Caixa projetado — 90 dias**")
+                st.caption("Estimativas de hoje até os próximos 89 dias. Percentuais são hipóteses, não probabilidades ou garantia de recebimento.")
+                c1, c2, c3 = st.columns(3)
+                caixa = c1.number_input("Caixa disponível agora (R$)", value=10000.0, step=500.0, key="cx_ini")
+                fator = c2.slider("Entrada conservadora (% da média)", 0, 100, 78, key="cx_hair") / 100
+                reserva = c3.number_input("Reserva mínima desejada (R$)", min_value=0.0, value=0.0, step=500.0, key="cx_reserva")
+                c1, c2 = st.columns(2)
+                queda = c2.slider("Queda adicional no cenário de estresse (%)", 0, 100, 20, key="cx_queda") / 100
+                st.caption("Informe o saldo atual e mantenha apenas pagamentos ainda não realizados nos agendamentos. O calendário inclui hoje: confira se algum repasse de hoje já está no saldo informado para não contá-lo novamente.")
+                if st.button("Atualizar recebimentos e histórico", key="cx_refresh"):
+                    get_repasses_passados.clear(str(user_id), token[-8:] if token else "", token, dias=30)
+                    get_recebimentos_futuros.clear(str(user_id), token[-8:] if token else "", token)
+                    st.rerun()
+                historico = get_repasses_passados(str(user_id), token[-8:] if token else "", token, dias=30)
+                media = float(historico["valor"].sum()) / 30 if not historico.empty else 0.0
+                modo = st.radio("Como definir a entrada diária após hoje + 7 dias?",
+                                ["Média dos últimos 30 dias", "Informar valor manualmente"],
+                                horizontal=True, key="cx_modo_entrada")
+                manual = modo == "Informar valor manualmente"
+                valor_manual = None
+                if manual:
+                    valor_manual = st.number_input("Entrada diária que deseja considerar (R$)",
+                        min_value=0.0, value=round(media, 2), step=100.0, format="%.2f", key="cx_valor_manual")
+                    st.caption("O valor informado será usado integralmente após o período programado, sem redução por percentual. Os recebimentos de hoje até hoje + 7 dias continuam vindo do calendário.")
+                if historico.empty:
+                    st.warning("Histórico indisponível ou sem repasses. Você pode informar uma entrada diária manual; não há média histórica validada.")
+                    if not manual:
+                        return
+                saidas = {}
+                vencidos = 0.0
+                invalidos = 0
+                if not agendamentos.empty:
+                    for _, conta in agendamentos[~agendamentos["pago"]].iterrows():
+                        dt = pd.to_datetime(conta["data"], errors="coerce")
+                        if pd.isna(dt):
+                            invalidos += 1
+                            continue
+                        dia = dt.date()
+                        valor = abs(float(conta["valor"]))
+                        if dia < hoje:
+                            vencidos += valor
+                            dia = hoje
+                        saidas[dia] = saidas.get(dia, 0.0) + valor
+                if invalidos:
+                    st.error(f"Existem {invalidos} contas pendentes sem data válida. Corrija antes de usar a projeção.")
+                    return
+                if vencidos:
+                    st.warning(f"R$ {vencidos:,.2f} em contas vencidas não pagas foram considerados como saída hoje.")
+                st.warning("A projeção desconta somente contas cadastradas. Cadastre todas as parcelas dos 90 dias, inclusive despesas mensais: marcar 'recorrente' não gera parcelas automaticamente. De hoje até hoje + 7 dias (8 datas) usamos somente o calendário; a partir de hoje + 8 dias, somente a entrada diária escolhida.")
+                programados = {pd.to_datetime(r["data"]).date(): float(r["valor"])
+                               for _, r in _rec_df.iterrows()}
+                if _rec_df.empty:
+                    st.warning("Calendário vazio: hoje e os próximos 7 dias terão entrada zero. Atualize e confira a consulta antes de decidir.")
+                entradas = {"Base": media, "Conservador": media * fator,
+                            "Estresse": media * fator * (1 - queda)}
+                cenarios = {nome: projetar_caixa(caixa, entrada, saidas, 90, programados, hoje)
+                            for nome, entrada in entradas.items()}
+                if manual:
+                    entradas = {"Manual": valor_manual}
+                    cenarios = {"Manual": projetar_caixa(caixa, valor_manual, saidas, 90, programados, hoje)}
+                    selecionado = "Manual"
+                else:
+                    selecionado = st.radio("Cenário para os indicadores", list(cenarios), index=0, horizontal=True, key="cx_cenario")
+                proj = cenarios[selecionado]
+                m1, m2, m3 = st.columns(3)
+                m1.metric("Programado: hoje + 7 dias", f"R$ {proj.iloc[:8]['entra'].sum():,.2f}")
+                m2.metric("Média diária dos últimos 30 dias", f"R$ {media:,.2f}" if not historico.empty else "Indisponível")
+                m3.metric("Entrada diária após hoje + 7 dias", f"R$ {entradas[selecionado]:,.2f}")
+                st.caption(f"Histórico: {hoje - timedelta(days=30):%d/%m/%Y} a {hoje - timedelta(days=1):%d/%m/%Y}. "
+                           f"Total encontrado: R$ {historico['valor'].sum():,.2f} ÷ 30 dias corridos (inclui dias sem repasse). "
+                           f"Calendário: {hoje:%d/%m} a {hoje + timedelta(days=7):%d/%m}. "
+                           f"Projeção pela entrada diária escolhida a partir de {hoje + timedelta(days=8):%d/%m}. "
+                           "No modo automático, percentuais alteram somente a projeção após o período programado. No modo manual, usamos exatamente o valor informado.")
+                minimo = min(caixa, float(proj["saldo"].min()))
+                c1, c2, c3, c4 = st.columns(4)
+                c1.metric("Menor saldo (inclui saldo inicial)", f"R$ {minimo:,.2f}")
+                for col, n in [(c2, 30), (c3, 60), (c4, 90)]:
+                    col.metric(f"Saldo ao fim de {n} dias", f"R$ {proj.iloc[n-1]['saldo']:,.2f}")
+                negativos = proj[proj["saldo"] < 0]
+                if caixa < 0 or not negativos.empty:
+                    primeira = hoje if caixa < 0 else negativos.iloc[0]["data"]
+                    st.error(f"Primeira falta de caixa: {primeira:%d/%m/%Y}. Necessidade máxima para não ficar negativo: R$ {max(0.0, -minimo):,.2f}.")
+                else:
+                    st.success("O saldo diário permanece não negativo neste cenário, considerando as contas cadastradas.")
+                st.metric("Valor adicional para preservar a reserva em todo o período", f"R$ {max(0.0, reserva - minimo):,.2f}")
+                st.caption("O gráfico mostra saldos ao fim de cada dia. A média é uma estimativa e depende da cobertura do histórico retornado pela API.")
+                linhas = pd.concat([df.assign(cenario=nome) for nome, df in cenarios.items()], ignore_index=True)
+                grafico = alt.Chart(linhas).mark_line().encode(
+                    x=alt.X("data:T", title="Data"), y=alt.Y("saldo:Q", title="Saldo projetado (R$)"),
+                    color=alt.Color("cenario:N", title="Cenário"),
+                    tooltip=[alt.Tooltip("data:T", format="%d/%m/%Y"), "cenario:N", alt.Tooltip("saldo:Q", format=",.2f")])
+                limites = alt.Chart(pd.DataFrame({"valor": [0, reserva]})).mark_rule(color="#DC2626", strokeDash=[4, 4]).encode(y="valor:Q")
+                st.altair_chart((grafico + limites).properties(height=300), use_container_width=True)
+                with st.expander("Ver projeção diária e baixar"):
+                    st.dataframe(proj, hide_index=True, use_container_width=True)
+                    st.download_button("Baixar cenário (CSV)", proj.to_csv(index=False, sep=";", decimal=","),
+                                       file_name="caixa_90_dias.csv", mime="text/csv", key="cx_csv")
+
+            render_simulacao_caixa(agend_df)
+
+            # ── Upload OFX ──
+            st.markdown('<div class="card">', unsafe_allow_html=True)
+            st.markdown("**📂 Importar Extrato Inter (OFX)**")
+            st.caption("Importe o extrato do Banco Inter PJ em formato OFX. Lançamentos novos são adicionados automaticamente sem duplicar.")
+            ofx_file = st.file_uploader("Selecione o arquivo OFX", type=["ofx","qfx"], key="ofx_upload")
+            if ofx_file:
+                novos_df = parse_ofx(ofx_file.read())
+                ids_existentes = set(extrato_df["id"].astype(str)) if not extrato_df.empty else set()
+                novos = novos_df[~novos_df["id"].astype(str).isin(ids_existentes)]
+                if novos.empty:
+                    st.info("Nenhum lançamento novo encontrado — extrato já importado.")
+                else:
+                    st.success(f"{len(novos)} novos lançamentos encontrados.")
+                    if st.button(f"✅ Importar {len(novos)} lançamentos", type="primary"):
+                        for _, row in novos.iterrows():
+                            save_lancamento(str(user_id), {
+                                "id":          str(row["id"]),
+                                "data":        row["data"].strftime("%Y-%m-%d") if pd.notna(row["data"]) else None,
+                                "valor":       float(row["valor"]),
+                                "memo":        str(row["memo"]),
+                                "categoria":   "",
+                                "conciliado":  False,
+                                "observacao":  "",
+                            })
+                        st.success("Extrato importado!")
+                        st.rerun(scope="fragment")
+            st.markdown('</div>', unsafe_allow_html=True)
+
+            # ── Conciliação do Extrato ──
+            st.markdown('<div class="card">', unsafe_allow_html=True)
+            pendentes_count = len(extrato_df[~extrato_df["conciliado"]]) if not extrato_df.empty and "conciliado" in extrato_df.columns else 0
+            total_count = len(extrato_df) if not extrato_df.empty else 0
+            _status_label = f"· {pendentes_count} pendentes" if pendentes_count > 0 else "· tudo conciliado ✅"
+            with st.expander(f"📋 Conciliação do Extrato — {total_count} lançamentos {_status_label}", expanded=False):
+                st.caption("Categorize cada lançamento. Entradas em verde, saídas em vermelho. Marque como conciliado após identificar.")
+                if extrato_df.empty:
+                    st.info("Nenhum lançamento importado ainda. Faça upload do OFX acima.")
+                else:
+                    # Filtros
+                    fc1, fc2 = st.columns(2)
+                    with fc1:
+                        filtro_status = st.radio("Filtrar por:", ["Todos", "Pendentes", "Conciliados"],
+                                                 horizontal=True, key="filtro_conciliacao")
+                    with fc2:
+                        filtro_cat = st.selectbox("Categoria:", ["Todas"] + CATEGORIAS_INTER, key="filtro_cat")
+
+                    df_show = extrato_df.copy()
+                    if filtro_status == "Pendentes":
+                        df_show = df_show[~df_show["conciliado"]]
+                    elif filtro_status == "Conciliados":
+                        df_show = df_show[df_show["conciliado"]]
+                    if filtro_cat != "Todas":
+                        df_show = df_show[df_show["categoria"] == filtro_cat]
+
+                    st.markdown(f"**{len(df_show)} lançamentos**")
+
+                    # Tabela de conciliação
+                    for idx, row in df_show.iterrows():
+                        cor_val = "#16A34A" if row["valor"] >= 0 else "#DC2626"
+                        sinal   = "+" if row["valor"] >= 0 else ""
+                        concil  = row["conciliado"]
+                        bg      = "#F0FDF4" if concil else "white"
+
+                        with st.container():
+                            c1, c2, c3, c4, c5 = st.columns([1.2, 1, 3, 2, 1.5])
+                            with c1:
+                                st.markdown(f"<div style='padding:8px 0;font-size:13px;color:#64748B;'>{pd.to_datetime(row['data']).strftime('%d/%m/%Y') if pd.notna(row['data']) else '–'}</div>", unsafe_allow_html=True)
+                            with c2:
+                                st.markdown(f"<div style='padding:8px 0;font-weight:800;color:{cor_val};'>{sinal}R$ {abs(row['valor']):,.2f}</div>", unsafe_allow_html=True)
+                            with c3:
+                                st.markdown(f"<div style='padding:8px 0;font-size:13px;color:#0F172A;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;'>{str(row['memo'])[:60]}</div>", unsafe_allow_html=True)
+                            with c4:
+                                cat_sel = st.selectbox("", [""] + CATEGORIAS_INTER,
+                                                       index=([""] + CATEGORIAS_INTER).index(row["categoria"]) if row["categoria"] in CATEGORIAS_INTER else 0,
+                                                       key=f"cat_{row['id']}", label_visibility="collapsed")
+                            with c5:
+                                concil_btn = st.checkbox("✅ Conciliado", value=bool(concil), key=f"conc_{row['id']}")
+
+                            obs_key = f"obs_{row['id']}"
+                            obs_val = st.text_input("", value=str(row["observacao"] or ""),
+                                                    placeholder="Observação (opcional)",
+                                                    key=obs_key, label_visibility="collapsed")
+
+                            if cat_sel != row["categoria"] or concil_btn != concil or obs_val != str(row["observacao"] or ""):
+                                update_lancamento(str(user_id), str(row["id"]), cat_sel, obs_val, concil_btn)
+                                st.rerun(scope="fragment")
+
+                            st.markdown("<hr style='margin:4px 0;border:none;border-top:1px solid #F1F5F9;'>", unsafe_allow_html=True)
+
+            st.markdown('</div>', unsafe_allow_html=True)
+
+
+            # ── Agendamentos ──
+            st.markdown('<div class="card">', unsafe_allow_html=True)
+            st.markdown('<div class="small-title">Agendamentos</div>', unsafe_allow_html=True)
+
+            with st.expander("➕ Novo agendamento"):
+                with st.form("form_agend", clear_on_submit=True):
+                    ag1, ag2, ag3 = st.columns(3)
+                    with ag1:
+                        ag_data  = st.date_input("Data vencimento", value=date.today())
+                        ag_valor = st.number_input("Valor (R$)", step=0.01, format="%.2f")
+                    with ag2:
+                        ag_desc  = st.text_input("Descrição")
+                        ag_cat   = st.selectbox("Categoria", CATEGORIAS_INTER)
+                    with ag3:
+                        ag_rec   = st.checkbox("Recorrente (mensal)")
+                    if st.form_submit_button("💾 Agendar", type="primary", use_container_width=True):
+                        if ag_valor == 0 or not ag_desc:
+                            st.error("Informe valor e descrição.")
+                        else:
+                            save_agendamento(str(user_id), {
+                                "data": ag_data.strftime("%Y-%m-%d"),
+                                "valor": ag_valor,
+                                "descricao": ag_desc,
+                                "categoria": ag_cat,
+                                "recorrente": ag_rec,
+                                "pago": False,
+                            })
+                            st.success("Agendamento salvo!")
+                            st.rerun(scope="fragment")
+
+            if not agend_df.empty:
+                for _, ag in agend_df[~agend_df["pago"]].iterrows():
+                    venc = pd.to_datetime(ag["data"])
+                    dias = (venc - pd.Timestamp.now()).days
+                    cor  = "#EF4444" if dias < 0 else "#F59E0B" if dias <= 3 else "#64748B"
+                    ac1, ac2, ac3, ac4, ac5 = st.columns([1.5, 3, 1.5, 1, 0.5])
+                    with ac1:
+                        st.markdown(f"<div style='color:{cor};font-weight:800;font-size:13px;padding:6px 0;'>{venc.strftime('%d/%m/%Y')}</div>", unsafe_allow_html=True)
+                    with ac2:
+                        st.markdown(f"<div style='padding:6px 0;font-size:13px;'>{ag['descricao']} <span style='color:#94A3B8;'>{ag['categoria']}</span></div>", unsafe_allow_html=True)
+                    with ac3:
+                        st.markdown(f"<div style='color:#EF4444;font-weight:800;padding:6px 0;'>R$ {abs(ag['valor']):,.2f}</div>", unsafe_allow_html=True)
+                    with ac4:
+                        if st.button("✅ Pago", key=f"pago_{ag['id']}"):
+                            get_supabase().table("agendamentos_inter").update({"pago": True}).eq("user_id", str(user_id)).eq("id", str(ag["id"])).execute()
+                            st.rerun(scope="fragment")
+                    with ac5:
+                        st.button("✏️", key=f"editar_pendente_{ag['id']}", help="Editar agendamento",
+                                  on_click=abrir_edicao_agendamento, args=(str(user_id), ag["id"]))
+                    editar_agendamento(str(user_id), ag)
+            else:
+                st.info("Nenhum agendamento pendente.")
+
+            # Agendamentos JÁ PAGOS — ficam ocultos da lista principal, mas podem ser
+            # excluídos aqui (ex.: lançamento duplicado marcado como pago por engano).
+            if not agend_df.empty and "pago" in agend_df.columns:
+                _pagos = agend_df[agend_df["pago"] == True]
+                if not _pagos.empty:
+                    with st.expander(f"✅ Agendamentos pagos ({len(_pagos)}) — clique para ver, editar ou excluir"):
+                        for _, ag in _pagos.iterrows():
+                            venc = pd.to_datetime(ag["data"])
+                            pc1, pc2, pc3, pc4, pc5 = st.columns([1.5, 3, 1.5, 1, 0.5])
+                            with pc1:
+                                st.markdown(f"<div style='color:#64748B;font-size:13px;padding:6px 0;'>{venc.strftime('%d/%m/%Y')}</div>", unsafe_allow_html=True)
+                            with pc2:
+                                st.markdown(f"<div style='padding:6px 0;font-size:13px;'>{ag['descricao']} <span style='color:#94A3B8;'>{ag['categoria']}</span></div>", unsafe_allow_html=True)
+                            with pc3:
+                                st.markdown(f"<div style='color:#16A34A;font-weight:800;padding:6px 0;'>R$ {abs(ag['valor']):,.2f} ✓</div>", unsafe_allow_html=True)
+                            with pc4:
+                                if st.button("🗑️ Excluir", key=f"del_{ag['id']}"):
+                                    excluir_agendamento(str(user_id), ag["id"])
+                                    st.rerun(scope="fragment")
+                            with pc5:
+                                st.button("✏️", key=f"editar_pago_{ag['id']}", help="Editar agendamento",
+                                          on_click=abrir_edicao_agendamento, args=(str(user_id), ag["id"]))
+                            editar_agendamento(str(user_id), ag)
+            st.markdown('</div>', unsafe_allow_html=True)
+
+            # ── Capital Investido ──
+            st.markdown('<div class="card">', unsafe_allow_html=True)
+            st.markdown('<div class="small-title">Capital Investido & ROI</div>', unsafe_allow_html=True)
+
+            with st.expander("➕ Registrar aporte / retirada"):
+                with st.form("form_capital", clear_on_submit=True):
+                    cap1, cap2 = st.columns(2)
+                    with cap1:
+                        cap_data  = st.date_input("Data", value=date.today())
+                        cap_valor = st.number_input("Valor (R$) — negativo para retirada", step=0.01, format="%.2f")
+                    with cap2:
+                        cap_desc = st.text_input("Descrição", placeholder="ex: Compra lote S_001")
+                        cap_cat  = st.selectbox("Categoria", ["Compra de estoque","Taxa/Tarifa","Retirada","Aporte","Outro"])
+                    if st.form_submit_button("💾 Registrar", type="primary", use_container_width=True):
+                        if cap_valor == 0:
+                            st.error("Valor não pode ser zero.")
+                        else:
+                            save_capital(str(user_id), {
+                                "data": cap_data.strftime("%Y-%m-%d"),
+                                "valor": cap_valor,
+                                "descricao": cap_desc,
+                                "categoria": cap_cat,
+                            })
+                            st.success(f"R$ {cap_valor:.2f} registrado.")
+                            st.rerun(scope="fragment")
+
+            if not capital_df.empty:
+                total_inv   = capital_df[capital_df["valor"] > 0]["valor"].sum()
+                total_ret   = capital_df[capital_df["valor"] < 0]["valor"].abs().sum()
+                saldo_cap   = capital_df["valor"].sum()
+                # Lucro acumulado — usa session_state se disponível (calculado na aba financeiro)
+                lucro_acum  = st.session_state.get("lucro_acumulado", 0.0)
+                roi         = (lucro_acum / total_inv * 100) if total_inv > 0 else 0.0
+                cor_roi     = "#16A34A" if roi >= 0 else "#DC2626"
+
+                # Calcula estoque em caixa
+                sb = get_supabase()
+                estoq_resp = sb.table("custos_sku").select("sku,custo_produto,qtd_disponivel").eq("user_id", str(user_id)).gt("qtd_disponivel", 0).execute()
+                estoque_caixa = sum(float(r["qtd_disponivel"]) * float(r["custo_produto"]) for r in (estoq_resp.data or []))
+                qtd_estoque   = sum(float(r["qtd_disponivel"]) for r in (estoq_resp.data or []))
+
+                # Média de vendas 15 dias — só conta qtd, NÃO processa FIFO
+                import zoneinfo as _tz
+                _agora = datetime.now(_tz.ZoneInfo("America/Sao_Paulo"))
+                _d15   = _agora - timedelta(days=15)
+                _from  = _d15.strftime("%Y-%m-%dT%H:%M:%S.000-03:00")
+                _to    = _agora.strftime("%Y-%m-%dT%H:%M:%S.000-03:00")
+                with st.spinner("Calculando média de vendas (15 dias)..."):
+                    _orders15 = get_orders(str(user_id), token, _from, _to)
+                qtd_15d = sum(
+                    int(item.get("quantity", 1) or 1)
+                    for o in _orders15 if o.get("status") != "cancelled"
+                    for item in o.get("order_items", [])
+                )
+                media_diaria = qtd_15d / 15
+                dias_estoque = int(qtd_estoque / media_diaria) if media_diaria > 0 else 0
+                cor_dias = "#16A34A" if dias_estoque >= 20 else "#F59E0B" if dias_estoque >= 10 else "#DC2626"
+
+                ci1, ci2, ci3 = st.columns(3)
+                ci1.markdown(f"""<div style="background:#F8FAFC;border:1px solid #E2E8F0;border-radius:16px;padding:24px;text-align:center;">
+                <div style="font-size:11px;font-weight:800;color:#64748B;text-transform:uppercase;letter-spacing:.5px;margin-bottom:8px;">Total Investido</div>
+                <div style="font-size:32px;font-weight:900;color:#0F172A;letter-spacing:-1px;">R$ {total_inv:,.2f}</div>
+            </div>""", unsafe_allow_html=True)
+                ci2.markdown(f"""<div style="background:#FFF7ED;border:1px solid #FED7AA;border-radius:16px;padding:24px;text-align:center;">
+                <div style="font-size:11px;font-weight:800;color:#C2410C;text-transform:uppercase;letter-spacing:.5px;margin-bottom:8px;">Estoque em Caixa</div>
+                <div style="font-size:32px;font-weight:900;color:#0F172A;letter-spacing:-1px;">R$ {estoque_caixa:,.2f}</div>
+                <div style="font-size:12px;color:#92400E;margin-top:4px;font-weight:600;">{int(qtd_estoque)} unidades disponíveis</div>
+            </div>""", unsafe_allow_html=True)
+                ci3.markdown(f"""<div style="background:#F8FAFC;border:1px solid #E2E8F0;border-radius:16px;padding:24px;text-align:center;">
+                <div style="font-size:11px;font-weight:800;color:#64748B;text-transform:uppercase;letter-spacing:.5px;margin-bottom:8px;">Dias de Estoque</div>
+                <div style="font-size:40px;font-weight:900;color:{cor_dias};letter-spacing:-1px;">{dias_estoque}</div>
+                <div style="font-size:12px;color:#64748B;margin-top:4px;font-weight:600;">média {media_diaria:.1f} un/dia (15d)</div>
+            </div>""", unsafe_allow_html=True)
+                st.markdown("<br>", unsafe_allow_html=True)
+
+                # Tabela de lançamentos estilizada
+                linhas_cap = ""
+                for _, row in capital_df.sort_values("data", ascending=False).iterrows():
+                    val  = float(row["valor"])
+                    cor  = "#16A34A" if val >= 0 else "#DC2626"
+                    sinal = "+" if val >= 0 else ""
+                    data_fmt = pd.to_datetime(row["data"]).strftime("%d/%m/%Y") if pd.notna(row["data"]) else "–"
+                    linhas_cap += f"""
+                <tr style="border-bottom:1px solid #F1F5F9;">
+                    <td style="padding:14px 12px;color:#64748B;font-size:13px;">{data_fmt}</td>
+                    <td style="padding:14px 12px;font-weight:600;color:#0F172A;">{row.get('descricao','')}</td>
+                    <td style="padding:14px 12px;">
+                        <span style="background:#EDE9FE;color:#6D28D9;border-radius:999px;padding:3px 10px;font-size:12px;font-weight:700;">
+                            {row.get('categoria','')}
+                        </span>
+                    </td>
+                    <td style="padding:14px 12px;text-align:right;font-weight:800;color:{cor};">{sinal}R$ {abs(val):,.2f}</td>
+                </tr>"""
+
+                st.markdown(f"""
+            <div style="border-radius:16px;border:1px solid #E7ECF5;overflow:hidden;">
+                <table style="width:100%;border-collapse:collapse;font-family:'Inter',sans-serif;font-size:14px;">
+                    <thead>
+                        <tr style="background:#F8FAFC;border-bottom:2px solid #E2E8F0;">
+                            <th style="padding:12px;text-align:left;color:#64748B;font-size:11px;font-weight:800;text-transform:uppercase;">Data</th>
+                            <th style="padding:12px;text-align:left;color:#64748B;font-size:11px;font-weight:800;text-transform:uppercase;">Descrição</th>
+                            <th style="padding:12px;text-align:left;color:#64748B;font-size:11px;font-weight:800;text-transform:uppercase;">Categoria</th>
+                            <th style="padding:12px;text-align:right;color:#64748B;font-size:11px;font-weight:800;text-transform:uppercase;">Valor</th>
+                        </tr>
+                    </thead>
+                    <tbody>{linhas_cap}</tbody>
+                </table>
+            </div>
+            """, unsafe_allow_html=True)
+
+            else:
+                st.info("Nenhum lançamento registrado ainda. Use o formulário acima para começar.")
+            st.markdown('</div>', unsafe_allow_html=True)
+
+
+        render_caixa()
+
+    # ══════════════════════════════════════════
+    # ABA: FECHAMENTO MENSAL
+    # ══════════════════════════════════════════
+    elif st.session_state["aba_ativa"] == "fechamento":
+        import calendar
+        from datetime import date as _date
+
+        # ── Funções Supabase para fechamentos ──
+        def get_fechamentos(uid):
             try:
-                sb.table("fechamentos_mensais")\
-                    .delete().eq("user_id", uid).eq("ano_mes", dados["ano_mes"]).execute()
-                sb.table("fechamentos_mensais").insert(payload).execute()
+                r = get_supabase().table("fechamentos_mensais")\
+                    .select("*").eq("user_id", uid).order("ano_mes", desc=True).execute()
+                return r.data or []
+            except Exception:
+                return []
+
+        def save_fechamento(uid, dados):
+            # Uma linha por usuário/mês; nunca apagar um fechamento após erro de gravação.
+            try:
+                get_supabase().table("fechamentos_mensais").upsert(
+                    {"user_id": uid, **st.session_state.get(f"financeiro_reaberto_{dados['ano_mes']}", {}), **dados}, on_conflict="user_id,ano_mes"
+                ).execute()
                 st.session_state["fech_erro"] = None
                 return True
-            except Exception as e2:
-                st.session_state["fech_erro"] = str(e2)
+            except Exception as exc:
+                st.session_state["fech_erro"] = str(exc)
                 return False
 
-    fechamentos = get_fechamentos(str(user_id))
-    fechamentos_map = {f["ano_mes"]: f for f in fechamentos}
+        CATEGORIAS_OPERACIONAIS = (
+            "Contabilidade", "Sistemas/assinaturas", "Armazenagem/depósito", "Outras despesas"
+        )
 
-    # ── Navegação de mês ──
-    hoje = _date.today()
-    if "fech_ano" not in st.session_state:
-        st.session_state["fech_ano"]  = hoje.year
-        st.session_state["fech_mes"]  = hoje.month - 1 if hoje.month > 1 else 12
-        if hoje.month == 1:
-            st.session_state["fech_ano"] = hoje.year - 1
+        def despesas_total(registro):
+            return sum(float(v or 0) for v in (registro.get("despesas_operacionais") or {}).values())
 
-    ano  = st.session_state["fech_ano"]
-    mes  = st.session_state["fech_mes"]
-    ano_mes = f"{ano}-{mes:02d}"
-    nome_mes = ["", "Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho",
-                "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro"][mes]
+        def resultado_operacional(registro):
+            # Preserva o resultado original, inclusive a conciliação de fretes reversos.
+            return float(registro.get("lucro_liquido") or 0) - despesas_total(registro)
 
-    fechado = ano_mes in fechamentos_map
-    dados_fech = fechamentos_map.get(ano_mes, {})
+        def margem_operacional(registro):
+            receita = float(registro.get("faturamento_bruto") or 0) - float(registro.get("devolucoes") or 0)
+            return resultado_operacional(registro) / receita * 100 if receita > 0 else 0.0
 
-    # ── Topo ──
-    st.markdown('<div style="padding:0 0 1.5rem 0;">', unsafe_allow_html=True)
-    t1, t2, t3 = st.columns([0.5, 2, 1])
-    with t1:
-        if st.button("◀", key="fech_prev"):
-            if mes == 1:
-                st.session_state["fech_mes"] = 12
-                st.session_state["fech_ano"] = ano - 1
-            else:
-                st.session_state["fech_mes"] = mes - 1
-            st.rerun()
-    with t2:
-        st.markdown(f"""
+        fechamentos = get_fechamentos(str(user_id))
+        fechamentos_map = {f["ano_mes"]: f for f in fechamentos}
+
+        # ── Navegação de mês ──
+        hoje = _date.today()
+        if "fech_ano" not in st.session_state:
+            st.session_state["fech_ano"]  = hoje.year
+            st.session_state["fech_mes"]  = hoje.month - 1 if hoje.month > 1 else 12
+            if hoje.month == 1:
+                st.session_state["fech_ano"] = hoje.year - 1
+
+        ano  = st.session_state["fech_ano"]
+        mes  = st.session_state["fech_mes"]
+        ano_mes = f"{ano}-{mes:02d}"
+        nome_mes = ["", "Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho",
+                    "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro"][mes]
+
+        fechado = ano_mes in fechamentos_map
+        dados_fech = fechamentos_map.get(ano_mes, {})
+
+        # ── Topo ──
+        st.markdown('<div style="padding:0 0 1.5rem 0;">', unsafe_allow_html=True)
+        t1, t2, t3 = st.columns([0.5, 2, 1])
+        with t1:
+            if st.button("◀", key="fech_prev"):
+                if mes == 1:
+                    st.session_state["fech_mes"] = 12
+                    st.session_state["fech_ano"] = ano - 1
+                else:
+                    st.session_state["fech_mes"] = mes - 1
+                st.rerun()
+        with t2:
+            st.markdown(f"""
         <div style='text-align:center;'>
           <div style='font-size:22px;font-weight:700;color:var(--color-text-primary,#0F172A);'>{nome_mes} {ano}</div>
           <div style='font-size:12px;color:#64748B;margin-top:2px;'>
             {"✅ Fechado em " + dados_fech.get("fechado_em","")[:10] if fechado else "⏳ Aguardando fechamento"}
           </div>
         </div>""", unsafe_allow_html=True)
-    with t3:
-        if st.button("▶", key="fech_next"):
-            if mes == 12:
-                st.session_state["fech_mes"] = 1
-                st.session_state["fech_ano"] = ano + 1
-            else:
-                st.session_state["fech_mes"] = mes + 1
-            st.rerun()
-    st.markdown('</div>', unsafe_allow_html=True)
+        with t3:
+            if st.button("▶", key="fech_next"):
+                if mes == 12:
+                    st.session_state["fech_mes"] = 1
+                    st.session_state["fech_ano"] = ano + 1
+                else:
+                    st.session_state["fech_mes"] = mes + 1
+                st.rerun()
+        st.markdown('</div>', unsafe_allow_html=True)
 
-    if fechado:
-        # ── Exibir fechamento salvo ──
-        d = dados_fech
-        fat         = float(d.get("faturamento_bruto", 0))
-        devol       = float(d.get("devolucoes", 0))
-        cancel_val  = float(d.get("cancelamentos_valor", 0))
-        fat_liq     = fat - devol  # cancelamentos não entram no faturamento, só devoluções saem
-        tarifas     = float(d.get("tarifas_ml", 0))
-        fretes      = float(d.get("frete_ml", 0))
-        ads_cost    = float(d.get("ads_cost", 0))
-        custos      = float(d.get("custo_produto", 0))
-        impostos    = float(d.get("impostos", 0))
-        lucro       = float(d.get("lucro_liquido", 0))
-        margem      = float(d.get("margem", 0))
-        pedidos     = int(d.get("pedidos", 0))
-        canceladas_n = int(d.get("canceladas", 0))
-        devolvidas_n = int(d.get("devolvidas", 0))
-        ticket      = float(d.get("ticket_medio", 0))
-        estoque     = float(d.get("estoque_valor", 0))
+        if fechado:
+            # ── Exibir fechamento salvo ──
+            d = dados_fech
+            fat         = float(d.get("faturamento_bruto", 0))
+            devol       = float(d.get("devolucoes", 0))
+            cancel_val  = float(d.get("cancelamentos_valor", 0))
+            fat_liq     = fat - devol  # cancelamentos não entram no faturamento, só devoluções saem
+            tarifas     = float(d.get("tarifas_ml", 0))
+            fretes      = float(d.get("frete_ml", 0))
+            ads_cost    = float(d.get("ads_cost", 0))
+            custos      = float(d.get("custo_produto", 0))
+            impostos    = float(d.get("impostos", 0))
+            lucro       = float(d.get("lucro_liquido", 0))
+            # Fechamentos automáticos guardam o lucro já descontado do frete reverso,
+            # mas a coluna frete_ml contém somente o frete de ida. A diferença
+            # concilia o custo reverso líquido, inclusive nos meses já fechados.
+            # Fechamentos manuais não têm essa separação e não permitem inferi-la.
+            frete_reverso = None
+            if "devolvidas" in d and "ads_cost" in d:
+                diferenca_frete = round(
+                    fat - tarifas - fretes - ads_cost - custos - impostos - lucro, 2
+                )
+                if diferenca_frete >= -0.01:
+                    frete_reverso = max(diferenca_frete, 0.0)
+            total_operacionais = despesas_total(d)
+            lucro = resultado_operacional(d)
+            margem = margem_operacional(d)
+            pedidos     = int(d.get("pedidos", 0))
+            canceladas_n = int(d.get("canceladas", 0))
+            devolvidas_n = int(d.get("devolvidas", 0))
+            ticket      = float(d.get("ticket_medio", 0))
+            estoque     = float(d.get("estoque_valor", 0))
 
-        # Waterfall (7 colunas: Faturamento | Cancel | Devol | Receita Líq | Tarif+Frete | Custo+Imp | Lucro)
-        st.markdown(f"""
+            # Waterfall (7 colunas: Faturamento | Cancel | Devol | Receita Líq | Tarif+Frete | Custo+Imp | Lucro)
+            st.markdown(f"""
         <div style='display:grid;grid-template-columns:repeat(7,1fr);border:1px solid #E2E8F0;border-radius:16px;overflow:hidden;margin-bottom:20px;'>
           <div style='padding:16px 14px;background:white;border-right:1px solid #E2E8F0;'>
             <div style='font-size:10px;color:#64748B;letter-spacing:.5px;text-transform:uppercase;margin-bottom:6px;'>Faturamento bruto</div>
@@ -5257,7 +5706,7 @@ elif st.session_state["aba_ativa"] == "fechamento":
             <div style='height:3px;background:#FCA5A5;border-radius:99px;margin-top:10px;'></div>
           </div>
           <div style='padding:16px 14px;background:#F0FDF4;'>
-            <div style='font-size:10px;color:#64748B;letter-spacing:.5px;text-transform:uppercase;margin-bottom:6px;'>Lucro líquido</div>
+            <div style='font-size:10px;color:#64748B;letter-spacing:.5px;text-transform:uppercase;margin-bottom:6px;'>Resultado operacional</div>
             <div style='font-size:20px;font-weight:800;color:#16A34A;'>R$ {lucro:,.0f}</div>
             <div style='font-size:11px;color:#16A34A;font-weight:700;margin-top:2px;'>margem {margem:.1f}%</div>
             <div style='height:3px;background:#16A34A;border-radius:99px;margin-top:10px;'></div>
@@ -5265,100 +5714,147 @@ elif st.session_state["aba_ativa"] == "fechamento":
         </div>
         """, unsafe_allow_html=True)
 
-        # Métricas rápidas
-        _total_coorte = pedidos + canceladas_n + devolvidas_n
-        _taxa_devol   = (devolvidas_n / _total_coorte * 100) if _total_coorte else 0
-        _taxa_cancel  = (canceladas_n / _total_coorte * 100) if _total_coorte else 0
-        _ads_pct = (ads_cost / fat * 100) if fat else 0
-        m1, m2, m3, m4 = st.columns(4)
-        for col, label, val, sub in [
-            (m1, "Ticket médio",        f"R$ {ticket:,.2f}",     f"lucro/venda R$ {lucro/pedidos:.2f}" if pedidos else "–"),
-            (m2, "Taxa de devolução",   f"{_taxa_devol:.1f}%",   f"{devolvidas_n} devol · {_total_coorte} total · {_taxa_cancel:.1f}% cancel"),
-            (m3, "ADS (Product Ads)",   f"R$ {ads_cost:,.0f}",   f"{_ads_pct:.1f}% do faturamento"),
-            (m4, "Margem líquida",      f"{margem:.1f}%",        f"lucro R$ {lucro:,.0f}"),
-        ]:
-            col.markdown(f"""
+            # Métricas rápidas
+            _total_coorte = pedidos + canceladas_n + devolvidas_n
+            _taxa_devol   = (devolvidas_n / _total_coorte * 100) if _total_coorte else 0
+            _taxa_cancel  = (canceladas_n / _total_coorte * 100) if _total_coorte else 0
+            _ads_pct = (ads_cost / fat * 100) if fat else 0
+            m1, m2, m3, m4, m5 = st.columns(5)
+            for col, label, val, sub in [
+                (m1, "Ticket médio",        f"R$ {ticket:,.2f}",     f"lucro/venda R$ {lucro/pedidos:.2f}" if pedidos else "–"),
+                (m2, "Taxa de devolução",   f"{_taxa_devol:.1f}%",   f"{devolvidas_n} devol · {_total_coorte} total · {_taxa_cancel:.1f}% cancel"),
+                (m3, "ADS (Product Ads)",   f"R$ {ads_cost:,.0f}",   f"{_ads_pct:.1f}% do faturamento"),
+                (m4, "Frete reverso no fechamento", f"R$ {frete_reverso:,.2f}" if frete_reverso is not None else "Não registrado",
+                                          "diferença inferida; confira os pedidos" if frete_reverso is not None else "total por pedido não foi salvo"),
+                (m5, "Margem operacional",      f"{margem:.1f}%",        f"lucro R$ {lucro:,.0f}"),
+            ]:
+                col.markdown(f"""
             <div style='background:#F8FAFC;border-radius:12px;padding:14px 16px;'>
               <div style='font-size:11px;color:#64748B;margin-bottom:6px;'>{label}</div>
               <div style='font-size:22px;font-weight:800;color:#0F172A;'>{val}</div>
               <div style='font-size:11px;color:#94A3B8;margin-top:3px;'>{sub}</div>
             </div>""", unsafe_allow_html=True)
 
-        st.markdown("<br>", unsafe_allow_html=True)
+            st.markdown("<br>", unsafe_allow_html=True)
 
-        # DRE + Histórico lado a lado
-        col_dre, col_hist = st.columns(2)
+            with st.expander("Conferir fretes reversos por pedido"):
+                st.caption("Consulta a situação atual das devoluções de vendas feitas neste mês. "
+                           "Reembolsos posteriores podem diferir do fechamento salvo.")
+                if st.button("Consultar devoluções", key=f"conferir_reverso_{ano_mes}"):
+                    inicio_mes = f"{ano_mes}-01T00:00:00.000-03:00"
+                    fim_mes = f"{ano_mes}-{calendar.monthrange(ano, mes)[1]:02d}T23:59:59.000-03:00"
+                    with st.spinner("Conferindo devoluções no Mercado Livre..."):
+                        pedidos_mes = get_orders(str(user_id), token, inicio_mes, fim_mes)
+                        reembolsos_mes = get_orders_reembolsados(pedidos_mes)
+                        ids_mes = tuple(sorted(str(o.get("id")) for o in pedidos_mes
+                            if o.get("status") == "cancelled" or str(o.get("id")) in reembolsos_mes))
+                        custos_mes = get_custos_devolucao(ids_mes, token[-8:] if token else "", token)
+                        envios_mes = tuple(sorted({o.get("shipping", {}).get("id") for o in pedidos_mes
+                                                   if o.get("shipping", {}).get("id")}))
+                        info_envios_mes = fetch_shipments_batch(envios_mes, token[-8:] if token else "", token)
+                        linhas_mes = parse_orders(pedidos_mes, reembolsados=reembolsos_mes,
+                                                  shipments_info=info_envios_mes,
+                                                  custos_devolucao=custos_mes)
+                    if linhas_mes.empty:
+                        st.info("Nenhum pedido encontrado neste mês.")
+                    else:
+                        devol_mes = linhas_mes[linhas_mes["Categoria"] == "devolvida"]
+                        if devol_mes.empty:
+                            st.info("Nenhuma devolução identificada entre as vendas deste mês.")
+                        else:
+                            resumo_reverso = (devol_mes.groupby("Venda", as_index=False)
+                                .agg({"Frete": "sum", "Frete reverso original": "max",
+                                      "Situação frete reverso": "first",
+                                      "Frete reverso confirmado": "first"}))
+                            cobrados = resumo_reverso[(resumo_reverso["Frete"] > 0) &
+                                                      resumo_reverso["Frete reverso confirmado"]]
+                            st.metric("Fretes cobrados atualmente", f"{len(cobrados)} pedido(s) · R$ {cobrados['Frete'].sum():,.2f}")
+                            st.dataframe(resumo_reverso.rename(columns={
+                                "Venda": "Pedido", "Frete": "Custo líquido (R$)",
+                                "Frete reverso original": "Custo original (R$)",
+                                "Situação frete reverso": "Situação",
+                                "Frete reverso confirmado": "Confirmado pela API",
+                            }), hide_index=True, use_container_width=True)
 
-        with col_dre:
-            st.markdown('<div class="card">', unsafe_allow_html=True)
-            st.markdown(f"**📋 DRE · {nome_mes} {ano}**")
-            linhas_dre = [
-                ("Receita bruta",     f"R$ {fat:,.2f}",              False),
-                ("  Cancelamentos",   f"(R$ {cancel_val:,.2f} · não enviados)", "info"),
-                ("  Devoluções",      f"− R$ {devol:,.2f}",          True),
-                ("Receita líquida",   f"R$ {fat_liq:,.2f}",          False),
-                ("  Tarifas ML",      f"− R$ {tarifas:,.2f}",        True),
-                ("  Frete ML",        f"− R$ {fretes:,.2f}",         True),
-                ("  ADS (Product Ads)", f"− R$ {ads_cost:,.2f}",     True),
-                ("  Custo produto",   f"− R$ {custos:,.2f}",         True),
-                ("  Impostos (4%)",   f"− R$ {impostos:,.2f}",       True),
-                ("Lucro líquido",     f"R$ {lucro:,.2f}",            False),
-            ]
-            for label, valor, negativo in linhas_dre:
-                peso = "font-weight:800;" if "líquido" in label or "bruta" in label else ""
-                if negativo == "info":
-                    cor = "color:#94A3B8;font-style:italic;"
-                elif negativo:
-                    cor = "color:#DC2626;"
-                elif "Lucro" in label:
-                    cor = "color:#16A34A;"
-                else:
-                    cor = ""
-                borda = "border-top:2px solid #E2E8F0;margin-top:4px;padding-top:8px;" if "líquido" in label or "Lucro" in label else ""
-                st.markdown(f"""
+            # DRE + Histórico lado a lado
+            col_dre, col_hist = st.columns(2)
+
+            with col_dre:
+                st.markdown('<div class="card">', unsafe_allow_html=True)
+                st.markdown(f"**📋 DRE · {nome_mes} {ano}**")
+                linhas_dre = [
+                    ("Receita bruta",     f"R$ {fat:,.2f}",              False),
+                    ("  Cancelamentos",   f"(R$ {cancel_val:,.2f} · não enviados)", "info"),
+                    ("  Devoluções",      f"− R$ {devol:,.2f}",          True),
+                    ("Receita líquida",   f"R$ {fat_liq:,.2f}",          False),
+                    ("  Tarifas ML",      f"− R$ {tarifas:,.2f}",        True),
+                    ("  Frete ML",        f"− R$ {fretes:,.2f}",         True),
+                    ("  ADS (Product Ads)", f"− R$ {ads_cost:,.2f}",     True),
+                    ("  Custo produto",   f"− R$ {custos:,.2f}",         True),
+                    ("  Impostos (4%)",   f"− R$ {impostos:,.2f}",       True),
+                    ("Resultado operacional",     f"R$ {lucro:,.2f}",            False),
+                ]
+                for label, valor, negativo in linhas_dre:
+                    if label == "Resultado operacional":
+                        with st.expander(f"Despesas operacionais · − R$ {total_operacionais:,.2f}"):
+                            for categoria, valor_despesa in (d.get("despesas_operacionais") or {}).items():
+                                st.text(f"{categoria}: R$ {float(valor_despesa or 0):,.2f}")
+                            if not total_operacionais:
+                                st.caption("Nenhuma despesa registrada. Edite os valores abaixo.")
+                    peso = "font-weight:800;" if "líquida" in label or "bruta" in label or "Resultado" in label else ""
+                    if negativo == "info":
+                        cor = "color:#94A3B8;font-style:italic;"
+                    elif negativo:
+                        cor = "color:#DC2626;"
+                    elif "Resultado" in label:
+                        cor = "color:#16A34A;"
+                    else:
+                        cor = ""
+                    borda = "border-top:2px solid #E2E8F0;margin-top:4px;padding-top:8px;" if "líquida" in label or "Resultado" in label else ""
+                    st.markdown(f"""
                 <div style='display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid #F1F5F9;font-size:13px;{borda}'>
                   <span style='color:#64748B;{peso}'>{label}</span>
                   <span style='{cor}{peso}'>{valor}</span>
                 </div>""", unsafe_allow_html=True)
-            st.markdown('</div>', unsafe_allow_html=True)
+                st.markdown('</div>', unsafe_allow_html=True)
 
-        with col_hist:
-            st.markdown('<div class="card">', unsafe_allow_html=True)
-            st.markdown("**📈 Histórico mensal**")
-            if fechamentos:
-                max_fat = max(float(f.get("faturamento_bruto", 0)) for f in fechamentos)
-                # Helper: gera HTML do delta (seta + %)
-                def _delta_html(atual, anterior):
-                    if anterior is None or anterior == 0:
-                        return ""
-                    var = (atual - anterior) / abs(anterior) * 100
-                    if abs(var) < 0.05:
-                        return ""
-                    if var > 0:
-                        return f"<span style='color:#16A34A;font-size:10px;font-weight:700;margin-left:4px;white-space:nowrap;'>▲ {var:.1f}%</span>"
-                    else:
-                        return f"<span style='color:#DC2626;font-size:10px;font-weight:700;margin-left:4px;white-space:nowrap;'>▼ {abs(var):.1f}%</span>"
+            with col_hist:
+                st.markdown('<div class="card">', unsafe_allow_html=True)
+                st.markdown("**📈 Histórico mensal**")
+                if fechamentos:
+                    max_fat = max(float(f.get("faturamento_bruto", 0)) for f in fechamentos)
+                    # Helper: gera HTML do delta (seta + %)
+                    def _delta_html(atual, anterior):
+                        if anterior is None or anterior == 0:
+                            return ""
+                        var = (atual - anterior) / abs(anterior) * 100
+                        if abs(var) < 0.05:
+                            return ""
+                        if var > 0:
+                            return f"<span style='color:#16A34A;font-size:10px;font-weight:700;margin-left:4px;white-space:nowrap;'>▲ {var:.1f}%</span>"
+                        else:
+                            return f"<span style='color:#DC2626;font-size:10px;font-weight:700;margin-left:4px;white-space:nowrap;'>▼ {abs(var):.1f}%</span>"
 
-                fech_list = fechamentos[:6]
-                for i, f in enumerate(fech_list):
-                    fm = f["ano_mes"]
-                    ano_h, mes_h = int(fm[:4]), int(fm[5:7])
-                    nome_h = ["","Jan","Fev","Mar","Abr","Mai","Jun","Jul","Ago","Set","Out","Nov","Dez"][mes_h]
-                    fat_h  = float(f.get("faturamento_bruto", 0))
-                    luc_h  = float(f.get("lucro_liquido", 0))
-                    mar_h  = float(f.get("margem", 0))
-                    pct    = int(fat_h / max_fat * 100) if max_fat > 0 else 0
-                    atual  = fm == ano_mes
-                    # Mês anterior (lista vem ordenada do mais recente pro mais antigo)
-                    prev = fechamentos[i+1] if i+1 < len(fechamentos) else None
-                    fat_prev = float(prev.get("faturamento_bruto", 0)) if prev else None
-                    luc_prev = float(prev.get("lucro_liquido", 0))    if prev else None
-                    mar_prev = float(prev.get("margem", 0))           if prev else None
-                    d_fat = _delta_html(fat_h, fat_prev)
-                    d_luc = _delta_html(luc_h, luc_prev)
-                    d_mar = _delta_html(mar_h, mar_prev)
+                    fech_list = fechamentos[:6]
+                    for i, f in enumerate(fech_list):
+                        fm = f["ano_mes"]
+                        ano_h, mes_h = int(fm[:4]), int(fm[5:7])
+                        nome_h = ["","Jan","Fev","Mar","Abr","Mai","Jun","Jul","Ago","Set","Out","Nov","Dez"][mes_h]
+                        fat_h  = float(f.get("faturamento_bruto", 0))
+                        luc_h  = resultado_operacional(f)
+                        mar_h  = margem_operacional(f)
+                        pct    = int(fat_h / max_fat * 100) if max_fat > 0 else 0
+                        atual  = fm == ano_mes
+                        # Mês anterior (lista vem ordenada do mais recente pro mais antigo)
+                        prev = fechamentos[i+1] if i+1 < len(fechamentos) else None
+                        fat_prev = float(prev.get("faturamento_bruto", 0)) if prev else None
+                        luc_prev = resultado_operacional(prev)    if prev else None
+                        mar_prev = margem_operacional(prev)           if prev else None
+                        d_fat = _delta_html(fat_h, fat_prev)
+                        d_luc = _delta_html(luc_h, luc_prev)
+                        d_mar = _delta_html(mar_h, mar_prev)
 
-                    st.markdown(f"""
+                        st.markdown(f"""
                     <div style='display:grid;grid-template-columns:55px 1fr 110px 90px;gap:8px;align-items:center;padding:7px 0;border-bottom:1px solid #F1F5F9;font-size:12px;'>
                       <span style='{"font-weight:800;color:#7C3AED;" if atual else "color:#64748B;"}'>{nome_h} {str(ano_h)[2:]}</span>
                       <div>
@@ -5371,234 +5867,759 @@ elif st.session_state["aba_ativa"] == "fechamento":
                       <span style='text-align:right;color:{"#16A34A" if mar_h >= 15 else "#64748B"};font-weight:700;'>{mar_h:.1f}%{d_mar}</span>
                     </div>""", unsafe_allow_html=True)
 
-                # ── Gráfico de linhas: Faturamento vs Lucro (duplo eixo) ──
-                st.markdown("<div style='height:16px;'></div>", unsafe_allow_html=True)
-                _meses_pt = ["","Jan","Fev","Mar","Abr","Mai","Jun","Jul","Ago","Set","Out","Nov","Dez"]
-                _df_hist = pd.DataFrame([{
-                    "ano_mes":  f["ano_mes"],
-                    "label":    f"{_meses_pt[int(f['ano_mes'][5:7])]}/{f['ano_mes'][2:4]}",
-                    "Faturamento": float(f.get("faturamento_bruto", 0)),
-                    "Lucro":       float(f.get("lucro_liquido", 0)),
-                } for f in fechamentos])
-                _df_hist = _df_hist.sort_values("ano_mes")
+                    # ── Gráfico de linhas: Faturamento vs Lucro (duplo eixo) ──
+                    st.markdown("<div style='height:16px;'></div>", unsafe_allow_html=True)
+                    _meses_pt = ["","Jan","Fev","Mar","Abr","Mai","Jun","Jul","Ago","Set","Out","Nov","Dez"]
+                    _df_hist = pd.DataFrame([{
+                        "ano_mes":  f["ano_mes"],
+                        "label":    f"{_meses_pt[int(f['ano_mes'][5:7])]}/{f['ano_mes'][2:4]}",
+                        "Faturamento": float(f.get("faturamento_bruto", 0)),
+                        "Resultado operacional":       resultado_operacional(f),
+                    } for f in fechamentos])
+                    _df_hist = _df_hist.sort_values("ano_mes")
 
-                _base = alt.Chart(_df_hist).encode(
-                    x=alt.X("label:N", title=None, sort=list(_df_hist["label"]),
-                            axis=alt.Axis(labelAngle=0, labelFontSize=10))
-                )
-                _l_fat = _base.mark_line(color="#7C3AED", strokeWidth=2.5, point=alt.OverlayMarkDef(filled=True, size=60, color="#7C3AED")).encode(
-                    y=alt.Y("Faturamento:Q", title="Faturamento (R$)", axis=alt.Axis(titleColor="#7C3AED", labelColor="#7C3AED", format=",.0f")),
-                    tooltip=[alt.Tooltip("label:N", title="Mês"), alt.Tooltip("Faturamento:Q", format=",.2f")]
-                )
-                _l_luc = _base.mark_line(color="#16A34A", strokeWidth=2.5, point=alt.OverlayMarkDef(filled=True, size=60, color="#16A34A")).encode(
-                    y=alt.Y("Lucro:Q", title="Lucro (R$)", axis=alt.Axis(titleColor="#16A34A", labelColor="#16A34A", format=",.0f")),
-                    tooltip=[alt.Tooltip("label:N", title="Mês"), alt.Tooltip("Lucro:Q", format=",.2f")]
-                )
-                _chart = alt.layer(_l_fat, _l_luc).resolve_scale(y="independent").properties(height=220)
-                st.altair_chart(_chart, use_container_width=True)
-            else:
-                st.info("Nenhum mês fechado ainda.")
-            st.markdown('</div>', unsafe_allow_html=True)
-
-        # Botão reabrir
-        st.markdown("<br>", unsafe_allow_html=True)
-        if st.button("🔓 Reabrir e editar este fechamento", key="reabrir_fech"):
-            del fechamentos_map[ano_mes]
-            fechados_novos = [f for f in fechamentos if f["ano_mes"] != ano_mes]
-            get_supabase().table("fechamentos_mensais")\
-                .delete().eq("user_id", str(user_id)).eq("ano_mes", ano_mes).execute()
-            st.rerun()
-
-    else:
-        # ── Formulário de fechamento ──
-        if st.session_state.get("fech_erro"):
-            st.error(f"❌ Erro ao salvar: {st.session_state['fech_erro']}")
-            st.info("💡 Verifique se a tabela 'fechamentos_mensais' foi criada no Supabase.")
-
-        st.info(f"ℹ️ {nome_mes} {ano} ainda não foi fechado. Preencha os dados abaixo ou clique em **Fechar automaticamente** para importar do dashboard.")
-        # Botão fechar automático
-        if st.button("⚡ Fechar automaticamente (importar do dashboard)", type="primary", key="auto_fech"):
-            # Buscar dados do período
-            import zoneinfo as _zi
-            _tz = _zi.ZoneInfo("America/Sao_Paulo")
-            from datetime import datetime as _dtt
-            import calendar as _cal
-            _ultimo_dia = _cal.monthrange(ano, mes)[1]
-            _df_from = f"{ano}-{mes:02d}-01T00:00:00.000-03:00"
-            _df_to   = f"{ano}-{mes:02d}-{_ultimo_dia:02d}T23:59:59.000-03:00"
-
-            with st.spinner("Buscando dados do período..."):
-                _headers_ml = {"Authorization": f"Bearer {token}"}
-
-                # ── QUERY 1: orders por date_created (coorte do mês) ──
-                _orders_dc = []
-                _offset, _limit = 0, 50
-                while True:
-                    _r = requests.get(f"{ML_API_BASE}/orders/search",
-                        headers=_headers_ml,
-                        params={"seller": user_id,
-                                "order.date_created.from": _df_from,
-                                "order.date_created.to": _df_to,
-                                "sort": "date_desc",
-                                "offset": _offset, "limit": _limit},
-                        timeout=30)
-                    if _r.status_code != 200: break
-                    _data = _r.json()
-                    _res  = _data.get("results", [])
-                    _orders_dc.extend(_res)
-                    _offset += _limit
-                    if _offset >= _data.get("paging", {}).get("total", 0) or not _res:
-                        break
-
-                # ── QUERY 2: canceladas com date_closed no mês (fechadas tardiamente) ──
-                _orders_dcl = []
-                _offset, _limit = 0, 50
-                while True:
-                    _r = requests.get(f"{ML_API_BASE}/orders/search",
-                        headers=_headers_ml,
-                        params={"seller": user_id,
-                                "order.date_closed.from": _df_from,
-                                "order.date_closed.to": _df_to,
-                                "order.status": "cancelled",
-                                "sort": "date_desc",
-                                "offset": _offset, "limit": _limit},
-                        timeout=30)
-                    if _r.status_code != 200: break
-                    _data = _r.json()
-                    _res  = _data.get("results", [])
-                    _orders_dcl.extend(_res)
-                    _offset += _limit
-                    if _offset >= _data.get("paging", {}).get("total", 0) or not _res:
-                        break
-
-                # ── Mesclar e deduplicar por order_id ──
-                _seen_ids   = set()
-                _all_orders = []
-                for o in _orders_dc + _orders_dcl:
-                    oid = str(o.get("id"))
-                    if oid in _seen_ids:
-                        continue
-                    _seen_ids.add(oid)
-                    _all_orders.append(o)
-
-                if _all_orders:
-                    _ship_ids = tuple(sorted({o.get("shipping",{}).get("id") for o in _all_orders if o.get("shipping",{}).get("id")}))
-                    _tok_hash = token[-8:] if token else ""
-                    _shipinfo = fetch_shipments_batch(_ship_ids, _tok_hash, token)
-                    _fretes   = {sid: info.get("cost", 0.0) for sid, info in _shipinfo.items()}
-                    _reimb    = get_orders_reembolsados(_all_orders)
-
-                    _ids_dev = tuple(sorted(str(o.get("id")) for o in _all_orders
-                        if o.get("status") == "cancelled" or str(o.get("id")) in _reimb))
-                    _custos_dev = get_custos_devolucao(_ids_dev, _tok_hash, token)
-                    _df_raw = parse_orders(_all_orders, _fretes, _reimb, _shipinfo,
-                                           _custos_dev)
-                    _df     = apply_costs_online(_df_raw, str(user_id))
-
-                    _aprov  = _df[_df["Categoria"] == "aprovada"]
-                    _cancel = _df[_df["Categoria"] == "cancelada"]
-                    _devol  = _df[_df["Categoria"] == "devolvida"]
-
-                    _fat        = _aprov["Receita Bruta"].sum()
-                    _cancel_val = abs(_cancel["Receita Bruta"].sum())
-                    _devol_val  = abs(_devol["Receita Bruta"].sum())
-                    _tar        = _aprov["Taxas ML"].sum()
-                    _frt        = _aprov["Frete"].sum()
-                    _cst        = _aprov["Custo Total"].sum()
-                    _imp        = _aprov["Imposto"].sum()
-
-                    # Gasto com ADS (Product Ads) no período
-                    _adv_id     = get_advertiser_id(token[-8:] if token else "", token)
-                    _ads_from   = f"{ano}-{mes:02d}-01"
-                    _ads_to     = f"{ano}-{mes:02d}-{_ultimo_dia:02d}"
-                    _ads_cost   = fetch_ads_cost(_adv_id, token[-8:] if token else "", token, _ads_from, _ads_to)
-
-                    _luc        = _aprov["Lucro"].sum() + _devol["Lucro"].sum() - _ads_cost
-                    _mar        = (_luc / _fat * 100) if _fat > 0 else 0
-                    _ped        = len(_aprov)
-                    _can_n      = len(_cancel)
-                    _dev_n      = len(_devol)
-                    _tick       = _fat / _ped if _ped else 0
-                    _cdf        = load_custos(str(user_id))
-                    _est        = sum(float(r.get("qtd_disponivel",0)) * float(r.get("custo_produto",0))
-                                    for _, r in _cdf.iterrows() if float(r.get("qtd_disponivel",0)) > 0) if not _cdf.empty else 0
-
-                    _saved = save_fechamento(str(user_id), {
-                        "ano_mes": ano_mes,
-                        "faturamento_bruto": round(_fat, 2),
-                        "devolucoes": round(_devol_val, 2),
-                        "cancelamentos_valor": round(_cancel_val, 2),
-                        "tarifas_ml": round(_tar, 2),
-                        "frete_ml": round(_frt, 2),
-                        "ads_cost": round(_ads_cost, 2),
-                        "custo_produto": round(_cst, 2),
-                        "impostos": round(_imp, 2),
-                        "lucro_liquido": round(_luc, 2),
-                        "margem": round(_mar, 2),
-                        "pedidos": _ped,
-                        "canceladas": _can_n,
-                        "devolvidas": _dev_n,
-                        "ticket_medio": round(_tick, 2),
-                        "estoque_valor": round(_est, 2),
-                        "fechado_em": _dtt.now(_tz).strftime("%Y-%m-%d %H:%M:%S"),
-                    })
-                    if _saved:
-                        st.success(f"✅ {nome_mes} {ano} fechado! Aprovadas: {_ped} · Cancel: {_can_n} (R$ {_cancel_val:,.0f}) · Devol: {_dev_n} (R$ {_devol_val:,.0f}) · ADS: R$ {_ads_cost:,.0f}")
-                        st.rerun()
+                    _base = alt.Chart(_df_hist).encode(
+                        x=alt.X("label:N", title=None, sort=list(_df_hist["label"]),
+                                axis=alt.Axis(labelAngle=0, labelFontSize=10))
+                    )
+                    _l_fat = _base.mark_line(color="#7C3AED", strokeWidth=2.5, point=alt.OverlayMarkDef(filled=True, size=60, color="#7C3AED")).encode(
+                        y=alt.Y("Faturamento:Q", title="Faturamento (R$)", axis=alt.Axis(titleColor="#7C3AED", labelColor="#7C3AED", format=",.0f")),
+                        tooltip=[alt.Tooltip("label:N", title="Mês"), alt.Tooltip("Faturamento:Q", format=",.2f")]
+                    )
+                    _l_luc = _base.mark_line(color="#16A34A", strokeWidth=2.5, point=alt.OverlayMarkDef(filled=True, size=60, color="#16A34A")).encode(
+                        y=alt.Y("Resultado operacional:Q", title="Resultado operacional (R$)", axis=alt.Axis(titleColor="#16A34A", labelColor="#16A34A", format=",.0f")),
+                        tooltip=[alt.Tooltip("label:N", title="Mês"), alt.Tooltip("Resultado operacional:Q", format=",.2f")]
+                    )
+                    _chart = alt.layer(_l_fat, _l_luc).resolve_scale(y="independent").properties(height=220)
+                    st.altair_chart(_chart, use_container_width=True)
                 else:
-                    st.warning("Nenhuma venda encontrada no período.")
+                    st.info("Nenhum mês fechado ainda.")
+                st.markdown('</div>', unsafe_allow_html=True)
 
-        st.markdown("<br>", unsafe_allow_html=True)
-        st.markdown("**Ou preencha manualmente:**")
+            st.markdown(f"**💰 Posição financeira · {calendar.monthrange(ano, mes)[1]:02d}/{mes:02d}/{ano}**")
+            mes_anterior = (_date(ano, mes, 1) - timedelta(days=1)).strftime("%Y-%m")
+            anterior = fechamentos_map.get(mes_anterior, {})
+            for col, label, campo in zip(st.columns(3), ("Caixa", "Estoque a custo", "Dívidas"),
+                                        ("caixa_saldo", "estoque_valor", "dividas_saldo")):
+                saldo, saldo_anterior = d.get(campo), anterior.get(campo)
+                delta = (f"R$ {float(saldo) - float(saldo_anterior):+,.2f} vs. mês anterior"
+                         if saldo is not None and saldo_anterior is not None else None)
+                col.metric(label, f"R$ {float(saldo):,.2f}" if saldo is not None else "Não informado",
+                           delta=delta, delta_color="inverse" if campo == "dividas_saldo" else "off")
+            st.caption("Estoque: retrato a custo salvo no fechamento; não é o saldo atual. "
+                       "Caixa e dívidas são saldos informados para o último dia do mês.")
+            with st.expander("Editar despesas operacionais e posição financeira"):
+                with st.form(f"financeiro_{ano_mes}"):
+                    categorias = dict.fromkeys(CATEGORIAS_OPERACIONAIS, 0.0)
+                    categorias.update(d.get("despesas_operacionais") or {})
+                    despesas_editadas = {cat: st.number_input(cat + " (R$)", min_value=0.0,
+                        value=float(valor or 0), step=0.01, format="%.2f") for cat, valor in categorias.items()}
+                    caixa_informado = st.checkbox("Registrar saldo de caixa", value=d.get("caixa_saldo") is not None)
+                    caixa_editado = st.number_input("Caixa disponível no fechamento (R$)", min_value=0.0,
+                        value=float(d.get("caixa_saldo") or 0), step=0.01, format="%.2f")
+                    dividas_informadas = st.checkbox("Registrar saldo de dívidas", value=d.get("dividas_saldo") is not None)
+                    dividas_editadas = st.number_input("Saldo devedor no fechamento (R$)", min_value=0.0,
+                        value=float(d.get("dividas_saldo") or 0), step=0.01, format="%.2f")
+                    if st.form_submit_button("Salvar despesas e saldos", type="primary"):
+                        try:
+                            get_supabase().table("fechamentos_mensais").update({
+                                "despesas_operacionais": despesas_editadas,
+                                "caixa_saldo": caixa_editado if caixa_informado else None,
+                                "dividas_saldo": dividas_editadas if dividas_informadas else None,
+                            }).eq("user_id", str(user_id)).eq("ano_mes", ano_mes).execute()
+                        except Exception as exc:
+                            st.error(f"Não foi possível salvar. Execute a migração SQL e tente novamente: {exc}")
+                        else:
+                            st.rerun()
 
-        with st.form(f"form_fech_{ano_mes}"):
-            c1, c2, c3 = st.columns(3)
-            with c1:
-                f_fat   = st.number_input("Faturamento bruto (R$)",  min_value=0.0, step=0.01, format="%.2f")
-                f_devol = st.number_input("Devoluções (R$)",          min_value=0.0, step=0.01, format="%.2f")
-                f_ped   = st.number_input("Pedidos aprovados",        min_value=0, step=1)
-            with c2:
-                f_tar   = st.number_input("Tarifas ML (R$)",          min_value=0.0, step=0.01, format="%.2f")
-                f_frt   = st.number_input("Frete ML (R$)",            min_value=0.0, step=0.01, format="%.2f")
-                f_can   = st.number_input("Pedidos cancelados",       min_value=0, step=1)
-            with c3:
-                f_cst   = st.number_input("Custo produto (R$)",       min_value=0.0, step=0.01, format="%.2f")
-                f_imp   = st.number_input("Impostos (R$)",            min_value=0.0, step=0.01, format="%.2f")
-                f_est   = st.number_input("Estoque em caixa (R$)",    min_value=0.0, step=0.01, format="%.2f")
-
-            if st.form_submit_button("💾 Salvar fechamento", type="primary", use_container_width=True):
-                from datetime import datetime as _dtt2
-                import zoneinfo as _zi2
-                _tz2 = _zi2.ZoneInfo("America/Sao_Paulo")
-                _luc_m  = f_fat - f_devol - f_tar - f_frt - f_cst - f_imp
-                _mar_m  = (_luc_m / f_fat * 100) if f_fat > 0 else 0
-                save_fechamento(str(user_id), {
-                    "ano_mes": ano_mes,
-                    "faturamento_bruto": round(f_fat, 2),
-                    "devolucoes": round(f_devol, 2),
-                    "tarifas_ml": round(f_tar, 2),
-                    "frete_ml": round(f_frt, 2),
-                    "custo_produto": round(f_cst, 2),
-                    "impostos": round(f_imp, 2),
-                    "lucro_liquido": round(_luc_m, 2),
-                    "margem": round(_mar_m, 2),
-                    "pedidos": int(f_ped),
-                    "canceladas": int(f_can),
-                    "ticket_medio": round(f_fat / f_ped if f_ped else 0, 2),
-                    "estoque_valor": round(f_est, 2),
-                    "fechado_em": _dtt2.now(_tz2).strftime("%Y-%m-%d %H:%M:%S"),
-                })
-                st.success(f"✅ {nome_mes} {ano} fechado!")
+            # Botão reabrir
+            st.markdown("<br>", unsafe_allow_html=True)
+            if st.button("🔓 Reabrir e editar este fechamento", key="reabrir_fech"):
+                st.session_state[f"financeiro_reaberto_{ano_mes}"] = {k: d.get(k) for k in ("despesas_operacionais", "caixa_saldo", "dividas_saldo")}
+                del fechamentos_map[ano_mes]
+                fechados_novos = [f for f in fechamentos if f["ano_mes"] != ano_mes]
+                get_supabase().table("fechamentos_mensais")\
+                    .delete().eq("user_id", str(user_id)).eq("ano_mes", ano_mes).execute()
                 st.rerun()
 
-# ══════════════════════════════════════════
-# ABA: SHOPEE
-# ══════════════════════════════════════════
-elif st.session_state["aba_ativa"] == "shopee":
-    render_shopee(get_supabase(), user_id)
+        else:
+            # ── Formulário de fechamento ──
+            if st.session_state.get("fech_erro"):
+                st.error(f"❌ Erro ao salvar: {st.session_state['fech_erro']}")
+                st.info("💡 Verifique se a tabela 'fechamentos_mensais' foi criada no Supabase.")
 
-# ══════════════════════════════════════════
-# ABA: PROMOÇÕES
-# ══════════════════════════════════════════
-elif st.session_state["aba_ativa"] == "promocoes":
-    render_promocoes(str(user_id), token)
+            st.info(f"ℹ️ {nome_mes} {ano} ainda não foi fechado. Preencha os dados abaixo ou clique em **Fechar automaticamente** para importar do dashboard.")
+            st.caption("Após fechar, use o painel abaixo do DRE para registrar despesas, caixa e dívidas. "
+                       "No fechamento automático, o estoque usa as quantidades disponíveis atuais: "
+                       "para meses antigos, confira o saldo e utilize o fechamento manual se necessário.")
+            # Botão fechar automático
+            if st.button("⚡ Fechar automaticamente (importar do dashboard)", type="primary", key="auto_fech"):
+                # Buscar dados do período
+                import zoneinfo as _zi
+                _tz = _zi.ZoneInfo("America/Sao_Paulo")
+                from datetime import datetime as _dtt
+                import calendar as _cal
+                _ultimo_dia = _cal.monthrange(ano, mes)[1]
+                _df_from = f"{ano}-{mes:02d}-01T00:00:00.000-03:00"
+                _df_to   = f"{ano}-{mes:02d}-{_ultimo_dia:02d}T23:59:59.000-03:00"
+
+                with st.spinner("Buscando dados do período..."):
+                    _headers_ml = {"Authorization": f"Bearer {token}"}
+
+                    # ── QUERY 1: orders por date_created (coorte do mês) ──
+                    _orders_dc = []
+                    _offset, _limit = 0, 50
+                    while True:
+                        _r = requests.get(f"{ML_API_BASE}/orders/search",
+                            headers=_headers_ml,
+                            params={"seller": user_id,
+                                    "order.date_created.from": _df_from,
+                                    "order.date_created.to": _df_to,
+                                    "sort": "date_desc",
+                                    "offset": _offset, "limit": _limit},
+                            timeout=30)
+                        if _r.status_code != 200: break
+                        _data = _r.json()
+                        _res  = _data.get("results", [])
+                        _orders_dc.extend(_res)
+                        _offset += _limit
+                        if _offset >= _data.get("paging", {}).get("total", 0) or not _res:
+                            break
+
+                    # ── QUERY 2: canceladas com date_closed no mês (fechadas tardiamente) ──
+                    _orders_dcl = []
+                    _offset, _limit = 0, 50
+                    while True:
+                        _r = requests.get(f"{ML_API_BASE}/orders/search",
+                            headers=_headers_ml,
+                            params={"seller": user_id,
+                                    "order.date_closed.from": _df_from,
+                                    "order.date_closed.to": _df_to,
+                                    "order.status": "cancelled",
+                                    "sort": "date_desc",
+                                    "offset": _offset, "limit": _limit},
+                            timeout=30)
+                        if _r.status_code != 200: break
+                        _data = _r.json()
+                        _res  = _data.get("results", [])
+                        _orders_dcl.extend(_res)
+                        _offset += _limit
+                        if _offset >= _data.get("paging", {}).get("total", 0) or not _res:
+                            break
+
+                    # ── Mesclar e deduplicar por order_id ──
+                    _seen_ids   = set()
+                    _all_orders = []
+                    for o in _orders_dc + _orders_dcl:
+                        oid = str(o.get("id"))
+                        if oid in _seen_ids:
+                            continue
+                        _seen_ids.add(oid)
+                        _all_orders.append(o)
+
+                    if _all_orders:
+                        _ship_ids = tuple(sorted({o.get("shipping",{}).get("id") for o in _all_orders if o.get("shipping",{}).get("id")}))
+                        _tok_hash = token[-8:] if token else ""
+                        _shipinfo = fetch_shipments_batch(_ship_ids, _tok_hash, token)
+                        _fretes   = {sid: info.get("cost", 0.0) for sid, info in _shipinfo.items()}
+                        _reimb    = get_orders_reembolsados(_all_orders)
+
+                        _ids_dev = tuple(sorted(str(o.get("id")) for o in _all_orders
+                            if o.get("status") == "cancelled" or str(o.get("id")) in _reimb))
+                        _custos_dev = get_custos_devolucao(_ids_dev, _tok_hash, token)
+                        _df_raw = parse_orders(_all_orders, _fretes, _reimb, _shipinfo,
+                                               _custos_dev)
+                        _df     = apply_costs_online(_df_raw, str(user_id))
+
+                        _aprov  = _df[_df["Categoria"] == "aprovada"]
+                        _cancel = _df[_df["Categoria"] == "cancelada"]
+                        _devol  = _df[_df["Categoria"] == "devolvida"]
+
+                        _fat        = _aprov["Receita Bruta"].sum()
+                        _cancel_val = abs(_cancel["Receita Bruta"].sum())
+                        _devol_val  = abs(_devol["Receita Bruta"].sum())
+                        _tar        = _aprov["Taxas ML"].sum()
+                        _frt        = _aprov["Frete"].sum()
+                        _cst        = _aprov["Custo Total"].sum()
+                        _imp        = _aprov["Imposto"].sum()
+
+                        # Gasto com ADS (Product Ads) no período
+                        _adv_id     = get_advertiser_id(token[-8:] if token else "", token)
+                        _ads_from   = f"{ano}-{mes:02d}-01"
+                        _ads_to     = f"{ano}-{mes:02d}-{_ultimo_dia:02d}"
+                        _ads_cost   = fetch_ads_cost(_adv_id, token[-8:] if token else "", token, _ads_from, _ads_to)
+
+                        _luc        = _aprov["Lucro"].sum() + _devol["Lucro"].sum() - _ads_cost
+                        _mar        = (_luc / _fat * 100) if _fat > 0 else 0
+                        _ped        = len(_aprov)
+                        _can_n      = len(_cancel)
+                        _dev_n      = len(_devol)
+                        _tick       = _fat / _ped if _ped else 0
+                        _cdf        = load_custos(str(user_id))
+                        _est        = sum(float(r.get("qtd_disponivel",0)) * float(r.get("custo_produto",0))
+                                        for _, r in _cdf.iterrows() if float(r.get("qtd_disponivel",0)) > 0) if not _cdf.empty else 0
+
+                        _saved = save_fechamento(str(user_id), {
+                            "ano_mes": ano_mes,
+                            "faturamento_bruto": round(_fat, 2),
+                            "devolucoes": round(_devol_val, 2),
+                            "cancelamentos_valor": round(_cancel_val, 2),
+                            "tarifas_ml": round(_tar, 2),
+                            "frete_ml": round(_frt, 2),
+                            "ads_cost": round(_ads_cost, 2),
+                            "custo_produto": round(_cst, 2),
+                            "impostos": round(_imp, 2),
+                            "lucro_liquido": round(_luc, 2),
+                            "margem": round(_mar, 2),
+                            "pedidos": _ped,
+                            "canceladas": _can_n,
+                            "devolvidas": _dev_n,
+                            "ticket_medio": round(_tick, 2),
+                            "estoque_valor": round(_est, 2),
+                            "fechado_em": _dtt.now(_tz).strftime("%Y-%m-%d %H:%M:%S"),
+                        })
+                        if _saved:
+                            st.success(f"✅ {nome_mes} {ano} fechado! Aprovadas: {_ped} · Cancel: {_can_n} (R$ {_cancel_val:,.0f}) · Devol: {_dev_n} (R$ {_devol_val:,.0f}) · ADS: R$ {_ads_cost:,.0f}")
+                            st.rerun()
+                    else:
+                        st.warning("Nenhuma venda encontrada no período.")
+
+            st.markdown("<br>", unsafe_allow_html=True)
+            st.markdown("**Ou preencha manualmente:**")
+
+            with st.form(f"form_fech_{ano_mes}"):
+                c1, c2, c3 = st.columns(3)
+                with c1:
+                    f_fat   = st.number_input("Faturamento bruto (R$)",  min_value=0.0, step=0.01, format="%.2f")
+                    f_devol = st.number_input("Devoluções (R$)",          min_value=0.0, step=0.01, format="%.2f")
+                    f_ped   = st.number_input("Pedidos aprovados",        min_value=0, step=1)
+                with c2:
+                    f_tar   = st.number_input("Tarifas ML (R$)",          min_value=0.0, step=0.01, format="%.2f")
+                    f_frt   = st.number_input("Frete ML (R$)",            min_value=0.0, step=0.01, format="%.2f")
+                    f_can   = st.number_input("Pedidos cancelados",       min_value=0, step=1)
+                with c3:
+                    f_cst   = st.number_input("Custo produto (R$)",       min_value=0.0, step=0.01, format="%.2f")
+                    f_imp   = st.number_input("Impostos (R$)",            min_value=0.0, step=0.01, format="%.2f")
+                    f_est   = st.number_input("Estoque a custo no fechamento (R$)",    min_value=0.0, step=0.01, format="%.2f")
+
+                if st.form_submit_button("💾 Salvar fechamento", type="primary", use_container_width=True):
+                    from datetime import datetime as _dtt2
+                    import zoneinfo as _zi2
+                    _tz2 = _zi2.ZoneInfo("America/Sao_Paulo")
+                    _luc_m  = f_fat - f_devol - f_tar - f_frt - f_cst - f_imp
+                    _mar_m  = (_luc_m / f_fat * 100) if f_fat > 0 else 0
+                    _salvo_manual = save_fechamento(str(user_id), {
+                        "ano_mes": ano_mes,
+                        "faturamento_bruto": round(f_fat, 2),
+                        "devolucoes": round(f_devol, 2),
+                        "tarifas_ml": round(f_tar, 2),
+                        "frete_ml": round(f_frt, 2),
+                        "custo_produto": round(f_cst, 2),
+                        "impostos": round(f_imp, 2),
+                        "lucro_liquido": round(_luc_m, 2),
+                        "margem": round(_mar_m, 2),
+                        "pedidos": int(f_ped),
+                        "canceladas": int(f_can),
+                        "ticket_medio": round(f_fat / f_ped if f_ped else 0, 2),
+                        "estoque_valor": round(f_est, 2),
+                        "fechado_em": _dtt2.now(_tz2).strftime("%Y-%m-%d %H:%M:%S"),
+                    })
+                    if _salvo_manual:
+                        st.success(f"✅ {nome_mes} {ano} fechado!")
+                        st.rerun()
+                    else:
+                        st.error("Não foi possível salvar o fechamento. Confira o banco e tente novamente.")
+
+    # ══════════════════════════════════════════
+    # ABA: SHOPEE
+    # ══════════════════════════════════════════
+    elif st.session_state["aba_ativa"] == "shopee":
+        render_shopee(get_supabase(), user_id)
+
+    # ══════════════════════════════════════════
+    # ABA: PROMOÇÕES
+    # ══════════════════════════════════════════
+    elif st.session_state["aba_ativa"] == "promocoes":
+        render_promocoes(str(user_id), token)
+
+
+    # ============================================================
+    # SIMULADOR DE FRETE MERCADO LIVRE
+    # SUBSTITUIR SOMENTE A SEÇÃO ANTERIOR DE FRETE
+    # Reutiliza a função get_token() do dashboard original
+    # ============================================================
+
+    import streamlit as st
+    import requests
+
+    st.divider()
+    st.header("📦 Simulador de Frete Mercado Livre")
+
+    st.caption(
+        "Informe os dados do produto, consulte um anúncio existente "
+        "ou simule o custo de frete com e sem categoria."
+    )
+
+    FRETE_API = "https://api.mercadolibre.com"
+
+
+    def frete_api_get(endpoint, token, params=None):
+        return requests.get(
+            f"{FRETE_API}{endpoint}",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/json",
+            },
+            params=params,
+            timeout=30,
+        )
+
+
+    def frete_extrair_custo(dados):
+        if not isinstance(dados, dict):
+            return None
+
+        return (
+            dados.get("coverage", {})
+            .get("all_country", {})
+            .get("list_cost")
+        )
+
+
+    def frete_mostrar_resultado(titulo, resposta):
+        st.markdown(f"#### {titulo}")
+        st.caption(f"HTTP {resposta.status_code}")
+
+        try:
+            dados = resposta.json()
+        except ValueError:
+            st.error("Resposta inválida da API.")
+            st.code(resposta.text[:2000])
+            return None
+
+        if resposta.status_code != 200:
+            st.error("Não foi possível calcular este cenário.")
+            with st.expander("Detalhes do erro"):
+                st.json(dados)
+            return None
+
+        custo = frete_extrair_custo(dados)
+
+        if custo is not None:
+            st.metric(
+                "Frete estimado",
+                f"R$ {float(custo):.2f}".replace(".", ",")
+            )
+
+            info = (
+                dados.get("coverage", {})
+                .get("all_country", {})
+            )
+
+            st.caption(
+                f"Peso faturável: "
+                f"{info.get('billable_weight', 'N/D')} g"
+            )
+        else:
+            st.warning(
+                "A API respondeu com sucesso, mas não retornou "
+                "o campo list_cost."
+            )
+
+        with st.expander("Ver resposta completa da API"):
+            st.json(dados)
+
+        return custo
+
+
+    # ------------------------------------------------------------
+    # 1. AUTENTICAÇÃO
+    # ------------------------------------------------------------
+
+    token = get_token()
+
+    if not token:
+        st.error(
+            "A conta do Mercado Livre não está autenticada. "
+            "Faça login pelo dashboard antes de consultar."
+        )
+        st.stop()
+
+
+    # ------------------------------------------------------------
+    # 2. ESTADO DOS CAMPOS
+    # ------------------------------------------------------------
+
+    valores_iniciais = {
+        "sim_frete_mlb": "",
+        "sim_frete_preco": 255.00,
+        "sim_frete_peso": 340,
+        "sim_frete_altura": 9.0,
+        "sim_frete_largura": 7.0,
+        "sim_frete_comprimento": 13.0,
+        "sim_frete_categoria": "",
+        "sim_frete_tipo": "gold_special",
+        "sim_frete_logistica": "drop_off",
+        "sim_frete_modo": "me2",
+        "sim_frete_gratis": True,
+        "sim_frete_vendedor": str(
+            st.session_state.get("user_id") or "3226004642"
+        ),
+    }
+
+    for chave, valor in valores_iniciais.items():
+        if chave not in st.session_state:
+            st.session_state[chave] = valor
+
+
+    # ------------------------------------------------------------
+    # 3. BUSCAR DADOS DE UM ANÚNCIO
+    # ------------------------------------------------------------
+
+    st.subheader("1. Identificação do produto")
+
+    st.text_input(
+        "Código do anúncio (opcional)",
+        placeholder="Ex.: MLB70040349",
+        key="sim_frete_mlb",
+    )
+
+    if st.button(
+        "📥 Buscar dados do anúncio",
+        key="sim_frete_buscar",
+    ):
+        codigo = st.session_state["sim_frete_mlb"].strip().upper()
+
+        if not codigo.startswith("MLB"):
+            st.warning("Informe um código MLB válido.")
+
+        else:
+            try:
+                resposta = frete_api_get(
+                    f"/items/{codigo}",
+                    token,
+                )
+
+                if resposta.status_code == 200:
+                    item = resposta.json()
+                    shipping = item.get("shipping") or {}
+
+                    st.session_state["sim_frete_preco"] = float(
+                        item.get("price") or 255
+                    )
+
+                    st.session_state["sim_frete_categoria"] = (
+                        item.get("category_id") or ""
+                    )
+
+                    tipo = item.get("listing_type_id")
+
+                    if tipo in ["gold_special", "gold_pro"]:
+                        st.session_state["sim_frete_tipo"] = tipo
+
+                    logistica = shipping.get("logistic_type")
+
+                    if logistica in [
+                        "drop_off",
+                        "cross_docking",
+                        "fulfillment",
+                    ]:
+                        st.session_state[
+                            "sim_frete_logistica"
+                        ] = logistica
+
+                    st.session_state["sim_frete_gratis"] = bool(
+                        shipping.get("free_shipping", True)
+                    )
+
+                    if item.get("seller_id"):
+                        st.session_state["sim_frete_vendedor"] = str(
+                            item["seller_id"]
+                        )
+
+                    st.success(
+                        f"Dados carregados: {item.get('title', codigo)}"
+                    )
+
+                    st.info(
+                        "Confira e ajuste o peso e as dimensões "
+                        "manualmente. Esses valores não foram "
+                        "extraídos do anúncio."
+                    )
+
+                else:
+                    st.error(
+                        f"Não foi possível consultar o anúncio. "
+                        f"HTTP {resposta.status_code}"
+                    )
+
+                    with st.expander("Resposta da API"):
+                        st.code(resposta.text[:2000])
+
+            except requests.RequestException as erro:
+                st.error(f"Erro de conexão: {erro}")
+
+
+    # ------------------------------------------------------------
+    # 4. CAMPOS EDITÁVEIS
+    # ------------------------------------------------------------
+
+    st.subheader("2. Dados para simulação")
+
+    col1, col2 = st.columns(2)
+
+    with col1:
+        st.number_input(
+            "Preço de venda (R$)",
+            min_value=0.01,
+            step=1.00,
+            format="%.2f",
+            key="sim_frete_preco",
+        )
+
+        st.number_input(
+            "Peso embalado (gramas)",
+            min_value=1,
+            step=10,
+            key="sim_frete_peso",
+        )
+
+        st.number_input(
+            "Altura (cm)",
+            min_value=0.1,
+            step=0.5,
+            key="sim_frete_altura",
+        )
+
+        st.number_input(
+            "Largura (cm)",
+            min_value=0.1,
+            step=0.5,
+            key="sim_frete_largura",
+        )
+
+    with col2:
+        st.number_input(
+            "Comprimento (cm)",
+            min_value=0.1,
+            step=0.5,
+            key="sim_frete_comprimento",
+        )
+
+        st.text_input(
+            "ID da categoria (opcional)",
+            placeholder="Ex.: MLB1234",
+            key="sim_frete_categoria",
+        )
+
+        st.selectbox(
+            "Tipo de anúncio",
+            options=["gold_special", "gold_pro"],
+            format_func=lambda x: {
+                "gold_special": "Clássico",
+                "gold_pro": "Premium",
+            }[x],
+            key="sim_frete_tipo",
+        )
+
+        st.selectbox(
+            "Modalidade logística",
+            options=[
+                "drop_off",
+                "cross_docking",
+                "fulfillment",
+            ],
+            format_func=lambda x: {
+                "drop_off": "Agência / Ponto de postagem",
+                "cross_docking": "Coleta",
+                "fulfillment": "Full",
+            }[x],
+            key="sim_frete_logistica",
+        )
+
+    st.text_input(
+        "ID do vendedor",
+        key="sim_frete_vendedor",
+    )
+
+    st.selectbox(
+        "Modo de envio",
+        options=["me2"],
+        key="sim_frete_modo",
+    )
+
+    st.checkbox(
+        "Anúncio com frete grátis",
+        key="sim_frete_gratis",
+    )
+
+    comparar_categoria = st.checkbox(
+        "Comparar custo com e sem categoria",
+        value=True,
+        key="sim_frete_comparar_categoria",
+    )
+
+    consultar_anuncio = st.checkbox(
+        "Consultar também pelo código MLB",
+        value=False,
+        key="sim_frete_consultar_item",
+    )
+
+
+    # ------------------------------------------------------------
+    # 5. SIMULAÇÃO
+    # ------------------------------------------------------------
+
+    st.divider()
+
+    if st.button(
+        "🔎 Calcular frete",
+        type="primary",
+        use_container_width=True,
+        key="sim_frete_calcular",
+    ):
+
+        vendedor = st.session_state[
+            "sim_frete_vendedor"
+        ].strip()
+
+        categoria = st.session_state[
+            "sim_frete_categoria"
+        ].strip().upper()
+
+        codigo = st.session_state[
+            "sim_frete_mlb"
+        ].strip().upper()
+
+        if not vendedor.isdigit():
+            st.error("Informe um ID de vendedor numérico.")
+            st.stop()
+
+        def formatar_medida(valor):
+            return f"{float(valor):g}"
+
+        dimensoes = (
+            f"{formatar_medida(st.session_state['sim_frete_altura'])}"
+            f"x{formatar_medida(st.session_state['sim_frete_largura'])}"
+            f"x{formatar_medida(st.session_state['sim_frete_comprimento'])}"
+            f",{st.session_state['sim_frete_peso']}"
+        )
+
+        endpoint = (
+            f"/users/{vendedor}/shipping_options/free"
+        )
+
+        params_base = {
+            "dimensions": dimensoes,
+            "item_price": st.session_state[
+                "sim_frete_preco"
+            ],
+            "listing_type_id": st.session_state[
+                "sim_frete_tipo"
+            ],
+            "mode": st.session_state[
+                "sim_frete_modo"
+            ],
+            "condition": "new",
+            "logistic_type": st.session_state[
+                "sim_frete_logistica"
+            ],
+            "free_shipping": str(
+                st.session_state["sim_frete_gratis"]
+            ).lower(),
+            "verbose": "true",
+        }
+
+        st.subheader("3. Resultado")
+
+        st.caption(
+            f"Dimensões enviadas: {dimensoes} | "
+            f"Preço: R$ {st.session_state['sim_frete_preco']:.2f}"
+        )
+
+        try:
+            with st.spinner("Consultando Mercado Livre..."):
+
+                params_com_categoria = dict(params_base)
+
+                if categoria:
+                    params_com_categoria[
+                        "category_id"
+                    ] = categoria
+
+                resposta_principal = frete_api_get(
+                    endpoint,
+                    token,
+                    params_com_categoria,
+                )
+
+            custo_principal = frete_mostrar_resultado(
+                "Simulação principal",
+                resposta_principal,
+            )
+
+            if (
+                comparar_categoria
+                and categoria
+            ):
+                with st.spinner(
+                    "Consultando cenário sem categoria..."
+                ):
+                    resposta_sem = frete_api_get(
+                        endpoint,
+                        token,
+                        params_base,
+                    )
+
+                custo_sem = frete_mostrar_resultado(
+                    "Comparação sem categoria",
+                    resposta_sem,
+                )
+
+                if (
+                    custo_principal is not None
+                    and custo_sem is not None
+                ):
+                    diferenca = (
+                        float(custo_principal)
+                        - float(custo_sem)
+                    )
+
+                    st.divider()
+
+                    if abs(diferenca) < 0.001:
+                        st.success(
+                            "A categoria não alterou o custo "
+                            "nesta consulta."
+                        )
+                    else:
+                        st.warning(
+                            "Diferença ao informar a categoria: "
+                            f"R$ {diferenca:+.2f}"
+                        )
+
+            if consultar_anuncio and codigo:
+                with st.spinner(
+                    "Consultando frete pelo anúncio..."
+                ):
+                    resposta_item = frete_api_get(
+                        endpoint,
+                        token,
+                        {
+                            "item_id": codigo,
+                            "verbose": "true",
+                        },
+                    )
+
+                frete_mostrar_resultado(
+                    "Consulta pelo anúncio MLB",
+                    resposta_item,
+                )
+
+        except requests.RequestException as erro:
+            st.error(f"Erro ao consultar a API: {erro}")
+
+
+    # ============================================================
+    # FIM DA SEÇÃO DE FRETE
+    # ============================================================
